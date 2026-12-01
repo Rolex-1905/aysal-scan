@@ -33,6 +33,7 @@ def render_markdown(report: ScanReport) -> str:
         f"- Files scanned: {report.files_scanned} · Commits scanned: {report.commits_scanned}",
         f"- Critical: {report.total_critical} · High: {report.total_high} · "
         f"Medium: {report.total_medium} · Low: {report.total_low} · Info: {report.total_info}",
+        *([f"- Baselined (accepted, not counted): {report.baselined}"] if report.baselined else []),
         "",
     ]
     if report.warnings:

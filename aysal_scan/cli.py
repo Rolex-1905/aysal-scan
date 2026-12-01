@@ -29,12 +29,15 @@ from pathlib import Path
 from typing import Optional
 
 import typer
+from rich import box
 from rich.console import Console
 from rich.markup import escape
+from rich.table import Table
 from rich.progress import BarColumn, Progress, SpinnerColumn, TextColumn, TimeElapsedColumn
 
 from aysal_scan import __version__
 from aysal_scan.blast_radius import NETWORK_SECRET_TYPES, run_blast_radius_concurrent
+from aysal_scan.baseline import BaselineError, apply_baseline, load_baseline, write_baseline
 from aysal_scan.compliance import apply_compliance
 from aysal_scan.config import ConfigError, compile_rules, find_config, load_config
 from aysal_scan.models import Finding, ScanReport, Severity
@@ -50,6 +53,10 @@ from aysal_scan.scanner.file_scanner import (
     configure_ignore,
     scan_directory_ex,
     scan_file,
+)
+from aysal_scan.fixer import (
+    DEFAULT_REPLACEMENT, apply_plan, build_plan, is_inside, needles_for, next_steps, unsafe_files,
+    write_replacements,
 )
 from aysal_scan.scanner.git_utils import GitScanError, scan_commits_ex, scan_staged
 from aysal_scan.safe_output import install as _make_streams_safe
@@ -184,6 +191,9 @@ class ScanOptions:
     max_file_size: int = DEFAULT_MAX_FILE_SIZE
     max_history_seconds: Optional[float] = None
     jobs: int = 0                       # 0 = automatic
+    baseline: Optional[str] = None
+    write_baseline: Optional[str] = None
+    prune_baseline: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -246,6 +256,21 @@ def _run_scan(target: Path, opts: ScanOptions) -> None:
         if suppressed:
             findings = [f for f in findings if f.id not in suppressed]
 
+        baseline_entries = {}
+        baselined = 0
+        if opts.baseline or opts.write_baseline:
+            baseline_path = Path(opts.baseline or opts.write_baseline)
+            try:
+                if baseline_path.exists() or opts.baseline:
+                    baseline_entries = load_baseline(baseline_path)
+            except BaselineError as exc:
+                _fail(str(exc))
+        present_ids = {f.id for f in findings}
+        if opts.baseline:
+            findings, base_result = apply_baseline(findings, baseline_entries)
+            baselined = base_result.suppressed
+            warnings.extend(base_result.warnings())
+
         if not opts.no_blast_radius and findings:
             network = sum(1 for f in findings if f.secret_type in NETWORK_SECRET_TYPES)
             if network:
@@ -285,10 +310,23 @@ def _run_scan(target: Path, opts: ScanOptions) -> None:
         total_low=totals[Severity.LOW],
         total_info=totals[Severity.INFO],
         passed=passed,
+        baselined=baselined,
         warnings=warnings,
     )
 
     _write_outputs(report, opts)
+
+    if opts.write_baseline:
+        total, new = write_baseline(
+            Path(opts.write_baseline), shown, existing=baseline_entries,
+            root=target if target.is_dir() else target.parent, prune=opts.prune_baseline,
+            present_ids=present_ids,
+        )
+        status.print(
+            f"[green]Baseline written:[/green] {escape(opts.write_baseline)} "
+            f"({total} entries, {new} new). Review it, add notes/expiry dates, and commit it."
+        )
+        return  # writing a baseline means "accept what was just reported"
 
     if not passed and not opts.no_fail:
         raise typer.Exit(EXIT_FINDINGS)
@@ -378,6 +416,9 @@ def scan(
     no_ignore_file: bool = typer.Option(False, "--no-ignore-file", help="Ignore any AysalScanignore in the scanned tree (use for UNTRUSTED repos)"),
     max_file_size: float = typer.Option(5.0, "--max-file-size", help="Skip files larger than this many MB"),
     max_time: Optional[float] = typer.Option(None, "--max-time", help="Stop a history scan after this many seconds"),
+    baseline: Optional[str] = typer.Option(None, "--baseline", help="Baseline file of accepted findings; only NEW findings alert"),
+    write_baseline: Optional[str] = typer.Option(None, "--write-baseline", help="Write/merge the displayed findings into this baseline file and exit 0"),
+    prune_baseline: bool = typer.Option(False, "--prune-baseline", help="With --write-baseline: drop entries that no longer match anything"),
     jobs: int = typer.Option(0, "--jobs", "-j", help="Worker processes for large directory scans (0 = automatic, 1 = single process)"),
 ) -> None:
     """Scan a path, file, or git URL for leaked secrets."""
@@ -395,6 +436,7 @@ def scan(
     fail_on = _from_cli_or_config(ctx, "fail_on", fail_on, cfg)
     no_blast_radius = _from_cli_or_config(ctx, "no_blast_radius", no_blast_radius, cfg)
     max_file_size = _from_cli_or_config(ctx, "max_file_size", max_file_size, cfg, "max_file_size_mb")
+    baseline = _from_cli_or_config(ctx, "baseline", baseline, cfg)
     cfg_allow = ",".join(str(x) for x in cfg.get("allow_list", []))
     allow_list = ",".join(x for x in (allow_list, cfg_allow) if x)
 
@@ -413,6 +455,8 @@ def scan(
         _fail("--max-file-size must be greater than 0")
     if jobs < 0:
         _fail("--jobs must be 0 (automatic) or greater")
+    if prune_baseline and not write_baseline:
+        _fail("--prune-baseline needs --write-baseline")
     if ignore_file and not Path(ignore_file).is_file():
         _fail(f"--ignore-file: file not found: {ignore_file}")
 
@@ -430,6 +474,7 @@ def scan(
         min_severity=min_severity, fail_on=fail_on, no_fail=no_fail, allow_list=allow_list,
         sarif_baseline=sarif_baseline, verbose=verbose,
         max_file_size=int(max_file_size * 1024 * 1024), max_history_seconds=max_time, jobs=jobs,
+        baseline=baseline, write_baseline=write_baseline, prune_baseline=prune_baseline,
     )
 
     target, is_temp = _resolve_target(path, full_history=full_history)
@@ -474,6 +519,113 @@ def _hook_path(repo: Path) -> Path:
     if not hooks.is_absolute():
         hooks = (repo / hooks).resolve()
     return hooks / "pre-commit"
+
+
+@app.command()
+def fix(
+    path: str = typer.Argument(".", help="Local directory to clean"),
+    apply: bool = typer.Option(False, "--apply", help="Actually modify files (default is a dry run)"),
+    replacement: str = typer.Option(DEFAULT_REPLACEMENT, "--replacement", help="Text that replaces each secret"),
+    min_severity: str = typer.Option("HIGH", "--min-severity", help="Lowest severity to fix"),
+    include_history: bool = typer.Option(False, "--include-history", help="Also collect secrets that only exist in git history"),
+    write_replacements_to: Optional[str] = typer.Option(None, "--write-replacements", help="Write a git-filter-repo replacements file here (CONTAINS SECRETS; must be outside the repo)"),
+    force: bool = typer.Option(False, "--force", help="Allow editing files with uncommitted changes or outside git"),
+    config: Optional[str] = typer.Option(None, "--config", help="Path to aysal-scan.toml (for custom rules)"),
+) -> None:
+    """Remove found secrets from your files and prepare the git-history clean-up (dry run by default)."""
+    cfg_path = Path(config) if config else find_config()
+    try:
+        cfg = load_config(cfg_path) if cfg_path else {}
+        register_custom_patterns(compile_rules(cfg.get("rules", [])))
+    except ConfigError as exc:
+        _fail(str(exc))
+    cutoff = _parse_severity(min_severity, "--min-severity")
+    target = Path(path).resolve()
+    if not target.is_dir():
+        _fail(f"fix needs a local directory, got: {path}")
+    configure_ignore(None, False)
+
+    findings, raw_values, _stats = scan_directory_ex(target)
+    findings = [f for f in deduplicate(findings) if f.severity.at_least(cutoff)]
+    history_findings: list[Finding] = []
+    if include_history:
+        try:
+            hist = scan_commits_ex(target, all_refs=True)
+        except GitScanError as exc:
+            _fail(str(exc))
+        tree_ids = {f.id for f in findings}
+        history_findings = [f for f in deduplicate(hist.findings)
+                            if f.severity.at_least(cutoff) and f.id not in tree_ids]
+        raw_values.update({f.id: hist.raw_values.get(f.id, "") for f in history_findings})
+
+    plan = build_plan(findings, raw_values, replacement)
+    for f in history_findings:
+        needles, reason = needles_for(f, raw_values.get(f.id, ""))
+        if reason or not needles:
+            plan.manual.append((f, "only in git history: " + (
+                reason or f"drop the file with: git filter-repo --path {f.file_path} --invert-paths")))
+        else:
+            plan.needles[f.id] = needles
+        plan.history_only.append(f)
+
+    if not findings and not history_findings:
+        console.print("[bold green]OK Nothing to fix.[/bold green]")
+        return
+
+    table = Table(box=box.SIMPLE, show_header=True, header_style="bold")
+    for col in ("File", "Type", "Secret", "Occurrences"):
+        table.add_column(col)
+    for e in plan.edits:
+        table.add_row(escape(_rel(e.path, target)), escape(e.secret_type.value), escape(e.masked), str(e.occurrences))
+    console.print(table)
+    for f, reason in plan.manual:
+        console.print(f"[yellow]Manual:[/yellow] {escape(f.secret_type.value)} in "
+                      f"{escape(_rel(Path(f.file_path), target))}: {escape(reason)}")
+
+    if write_replacements_to:
+        out = Path(write_replacements_to)
+        if is_inside(out, target) and not force:
+            _fail("--write-replacements must point OUTSIDE the repository "
+                  "(it contains secrets and must never be committed).")
+        n = write_replacements(out, plan, replacement)
+        console.print(f"[bold red]Wrote {n} replacement rule(s) to {escape(str(out))}. "
+                      "This file CONTAINS SECRETS: delete it when you are done.[/bold red]")
+
+    exit_code = 0
+    if not apply:
+        console.print(f"\n[bold]Dry run:[/bold] {len(plan.files)} file(s) would change. "
+                      "Re-run with --apply to modify them.")
+    else:
+        unsafe = unsafe_files(plan)
+        if unsafe and not force:
+            for p_, state in unsafe:
+                status.print(f"[red]Refusing:[/red] {escape(_rel(p_, target))} is {state}. Commit or stash first "
+                             "so the edit can be undone with git, or use --force.")
+            raise typer.Exit(EXIT_ERROR)
+        changed = apply_plan(findings, raw_values, plan, replacement)
+        console.print(f"\n[bold green]OK Modified {len(changed)} file(s).[/bold green] "
+                      "Undo any file with: git checkout -- <file>")
+        after, _raw, _st = scan_directory_ex(target)
+        manual_ids = {f.id for f, _ in plan.manual}
+        remaining = ({f.id for f in deduplicate(after)} & {f.id for f in findings}) - manual_ids
+        if remaining:
+            status.print(f"[red]{len(remaining)} finding(s) are still present after the edit.[/red]")
+            exit_code = EXIT_FINDINGS
+        if plan.manual:
+            exit_code = EXIT_FINDINGS
+
+    console.print()
+    for line in next_steps(findings + history_findings, write_replacements_to):
+        console.print(escape(line))
+    if exit_code:
+        raise typer.Exit(exit_code)
+
+
+def _rel(path: Path, root: Path) -> str:
+    try:
+        return path.resolve().relative_to(root).as_posix()
+    except ValueError:
+        return str(path)
 
 
 @app.command("install-hook")

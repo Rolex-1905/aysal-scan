@@ -32,6 +32,10 @@ from aysal_scan.blast_radius.huggingface import HuggingFaceChecker
 from aysal_scan.blast_radius.npm import NpmChecker
 from aysal_scan.blast_radius.openai_checker import OpenAIChecker
 from aysal_scan.blast_radius.sendgrid import SendGridChecker
+from aysal_scan.blast_radius.services import (
+    AirtableChecker, AsanaChecker, CircleCIChecker, DiscordChecker, GroqChecker, MailchimpChecker,
+    MailgunChecker, OpenRouterChecker, PulumiChecker, ReplicateChecker, SentryChecker, TerraformChecker,
+)
 from aysal_scan.blast_radius.slack import SlackChecker
 from aysal_scan.blast_radius.stripe import StripeChecker
 from aysal_scan.blast_radius.twilio import TwilioChecker
@@ -49,6 +53,18 @@ PROVIDERS: dict[str, tuple[str, Callable, str, str]] = {
     "twilio": ("AYSAL_LIVE_TWILIO", TwilioChecker, "ACCOUNT_SID:AUTH_TOKEN", "free trial"),
     "aws": ("AYSAL_LIVE_AWS", AWSChecker, "ACCESS_KEY_ID:SECRET_ACCESS_KEY", "free via a canarytoken"),
     "google": ("AYSAL_LIVE_GOOGLE", GoogleChecker, "API key AIza...", "free (no billing needed for YouTube Data API)"),
+    "groq": ("AYSAL_LIVE_GROQ", GroqChecker, "API key gsk_...", "free tier"),
+    "openrouter": ("AYSAL_LIVE_OPENROUTER", OpenRouterChecker, "API key sk-or-v1-...", "free key (credits optional)"),
+    "replicate": ("AYSAL_LIVE_REPLICATE", ReplicateChecker, "API token r8_...", "free account"),
+    "mailgun": ("AYSAL_LIVE_MAILGUN", MailgunChecker, "private API key key-...", "free tier"),
+    "mailchimp": ("AYSAL_LIVE_MAILCHIMP", MailchimpChecker, "API key ...-us21", "free plan"),
+    "asana": ("AYSAL_LIVE_ASANA", AsanaChecker, "personal access token", "free"),
+    "circleci": ("AYSAL_LIVE_CIRCLECI", CircleCIChecker, "personal API token", "free"),
+    "pulumi": ("AYSAL_LIVE_PULUMI", PulumiChecker, "access token pul-...", "free"),
+    "terraform": ("AYSAL_LIVE_TERRAFORM", TerraformChecker, "user/API token", "free"),
+    "discord": ("AYSAL_LIVE_DISCORD", DiscordChecker, "bot token", "free"),
+    "airtable": ("AYSAL_LIVE_AIRTABLE", AirtableChecker, "personal access token pat...", "free"),
+    "sentry": ("AYSAL_LIVE_SENTRY", SentryChecker, "auth token sntrys_...", "free tier"),
     "anthropic": ("AYSAL_LIVE_ANTHROPIC", AnthropicChecker, "API key sk-ant-...", "paid (prepaid credit)"),
     "openai": ("AYSAL_LIVE_OPENAI", OpenAIChecker, "API key sk-...", "paid (prepaid credit)"),
     "digitalocean": ("AYSAL_LIVE_DIGITALOCEAN", DigitalOceanChecker, "API token dop_v1_...", "needs a payment card"),

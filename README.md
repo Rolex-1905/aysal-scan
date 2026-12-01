@@ -105,7 +105,7 @@ public-by-design key −15). Findings are ordered by severity, then score.
 
 ## Supported secrets
 
-Detection covers about 40 rules. “Verify” means a read-only provider check exists; everything else
+Detection covers about 60 rules. “Verify” means a read-only provider check exists; everything else
 is detected and scored without a network call.
 
 | Group | Detected | Verify |
@@ -115,7 +115,12 @@ is detected and scored without a network call.
 | AI / ML | OpenAI, Anthropic, Hugging Face | ✔ all three |
 | Payments & SaaS | Stripe (live / restricted / test / publishable), SendGrid, Twilio, Slack (bot / user / webhook), Heroku, DigitalOcean, Shopify, Telegram, Databricks, Postman, Linear, Notion, PlanetScale, Supabase | Stripe ✔ · SendGrid ✔ · Twilio ✔ · Slack ✔ · Heroku ✔ · DigitalOcean ✔ |
 | Crypto & connection strings | Private keys (RSA, EC, DSA, OpenSSH, PKCS#8, encrypted, PGP), age secret keys, database URLs (Postgres, MySQL, MongoDB, Redis, AMQP, MSSQL), JWTs | JWT: decoded (signature cannot be verified) |
+| More AI / ML | Groq, Replicate, OpenRouter, Perplexity, xAI, LangSmith, Pinecone | Groq ✔ · Replicate ✔ · OpenRouter ✔ (see note) |
+| Developer & infra services | Sentry, New Relic, CircleCI, Terraform Cloud, Pulumi, Grafana, Atlassian, Discord bot, Dropbox, Airtable, Asana, Contentful | Sentry ✔ · CircleCI ✔ · Terraform ✔ · Pulumi ✔ · Discord ✔ · Airtable ✔ · Asana ✔ (see note) |
+| Email / payments (more) | Mailchimp, Mailgun, Square, Braintree | Mailchimp ✔ · Mailgun ✔ |
 | Heuristic | `password=`/`token=`-style assignments (placeholder- and code-reference-filtered), high-entropy strings | — |
+
+Verifiers marked “see note” were written from each provider's documentation and are covered by mocked tests only: they have **not** been exercised against the live APIs by the maintainers. Use `scripts/live_verify.py` with your own free throwaway credential to check one (see `docs/LIVE_VERIFICATION.md`).
 
 Plus your own rules (below).
 
@@ -151,6 +156,40 @@ API_KEY = "sk_live_..."   # aysal-scan:allow
 
 `gitleaks:allow` and `pragma: allowlist secret` work too. For whole files or folders use
 `AysalScanignore`; to suppress by finding id use `--allow-list`.
+
+## Baselines: accept what you know, alert on what is new
+
+```bash
+aysal-scan scan . --write-baseline .aysal-baseline.json     # accept today's findings (exit 0)
+aysal-scan scan . --baseline .aysal-baseline.json           # from now on only NEW findings fail
+```
+
+The baseline stores finding ids and masked metadata, never secrets. Edit it to add a `note` and an
+`expires` date to any entry: when an entry expires its finding is reported again, so accepted risk cannot be
+forgotten. Entries that no longer match anything are reported as stale; remove them with
+`--write-baseline FILE --prune-baseline`. Baselined findings are not verified over the network and are not
+counted in totals (the report shows how many were accepted). Set `baseline = "path"` in `aysal-scan.toml`
+to make it the default.
+
+## Fixing a leak: `aysal-scan fix`
+
+```bash
+aysal-scan fix .                       # dry run: shows what would change (masked), changes nothing
+aysal-scan fix . --apply               # replaces each secret in your files with REDACTED_BY_AYSAL_SCAN
+aysal-scan fix . --include-history --write-replacements ../replacements.txt
+```
+
+* **Git is the undo button.** Files with uncommitted changes, or untracked files, are refused (override with
+  `--force`), so any edit can be reverted with `git checkout -- <file>`. No backup copy is written, because a
+  backup would contain the secret.
+* Secrets are never printed. The optional replacements file for `git filter-repo` is the only place they are
+  written; it must be outside the repository, is created with mode 0600, and must be deleted afterwards.
+* Private-key blocks are replaced as a whole; database URLs lose only their password; AWS and Twilio
+  credential pairs are replaced together. Base64-encoded secrets and service-account key files are left for
+  you to handle by hand and are listed as such.
+* **Editing files does not make a leaked credential safe.** The command always prints the revoke steps first,
+  then the history rewrite (`git filter-repo --replace-text`, force-push, re-clone). `--include-history` also
+  collects secrets that exist only in old commits.
 
 ## Encoded secrets
 

@@ -10,6 +10,27 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
+## [1.1.0.dev3] - 2026-11-24 (development milestone; not published)
+
+### Added
+- **Baseline files** (`--baseline`, `--write-baseline`, `--prune-baseline`, `baseline =` in the config): accept
+  known findings and alert only on new ones. Entries can carry a note and an expiry date (expired entries are
+  reported again); stale entries are reported; baselined findings are not verified over the network. The file
+  holds ids and masked metadata only.
+- **`aysal-scan fix`**: replaces found secrets in the working tree (dry run unless `--apply`; refuses files
+  with uncommitted changes or untracked files unless `--force`; never prints or backs up secrets; preserves
+  line endings, file modes and unrelated bytes) and prints the revoke and history-rewrite steps.
+  `--include-history` and `--write-replacements` prepare a `git filter-repo --replace-text` file (outside the
+  repo, mode 0600).
+- **23 new secret types** (Sentry, New Relic, Mailchimp, Mailgun, Square, Braintree, Atlassian, CircleCI,
+  Terraform Cloud, Pulumi, Grafana, Groq, Replicate, OpenRouter, Perplexity, xAI, LangSmith, Pinecone, Discord
+  bot, Dropbox, Airtable, Asana, Contentful) with provider-specific revoke guidance. A scan of 584 files of the
+  Python standard library produced no hits from the new rules.
+- **12 new read-only verifiers** (Groq, OpenRouter, Replicate, Mailgun, Mailchimp, Asana, CircleCI, Pulumi,
+  Terraform Cloud, Discord, Airtable, Sentry) on a declarative base class that uses the shared status
+  classifier. Mailchimp validates the key's data-centre suffix before it becomes part of a host name. They are
+  not yet verified against the live APIs; `scripts/live_verify.py` knows them all.
+
 ## [1.1.0.dev2] - 2026-11-12 (development milestone; not published)
 
 ### Added

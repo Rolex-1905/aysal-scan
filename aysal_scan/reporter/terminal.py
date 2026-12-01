@@ -168,6 +168,8 @@ def print_report(report: ScanReport, verbose: bool = False) -> None:
     table.add_row("Findings", str(len(report.findings)))
     if hidden:
         table.add_row("Hidden by --min-severity", str(hidden))
+    if report.baselined:
+        table.add_row("Baselined (accepted)", str(report.baselined))
     if report.total_critical:
         table.add_row("Critical", f"[bold red]{report.total_critical}[/bold red]")
     if report.total_high:
