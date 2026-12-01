@@ -26,6 +26,7 @@ from aysal_scan.blast_radius.openai_checker import OpenAIChecker
 from aysal_scan.blast_radius.pypi import PyPIChecker
 from aysal_scan.blast_radius.sendgrid import SendGridChecker
 from aysal_scan.blast_radius.slack import SlackChecker
+from aysal_scan.blast_radius.services import SERVICE_CHECKERS
 from aysal_scan.blast_radius.slack_webhook import SlackWebhookChecker
 from aysal_scan.blast_radius.stripe import StripeChecker
 from aysal_scan.blast_radius.twilio import TwilioChecker
@@ -55,6 +56,7 @@ _NETWORK_CHECKERS = {
     SecretType.TWILIO: TwilioChecker(),
     SecretType.HEROKU: HerokuChecker(),
     SecretType.GOOGLE_API: GoogleChecker(),
+    **SERVICE_CHECKERS,
 }
 
 # Checkers that never touch the network (decode / static analysis only).

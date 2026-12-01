@@ -30,7 +30,7 @@ from aysal_scan.scanner.patterns import SecretPattern
 CONFIG_FILE_NAMES = ("aysal-scan.toml", ".aysal-scan.toml")
 
 _KNOWN_KEYS = {
-    "min_severity", "fail_on", "no_blast_radius", "max_file_size_mb", "allow_list", "rules",
+    "min_severity", "fail_on", "no_blast_radius", "max_file_size_mb", "allow_list", "rules", "baseline",
 }
 
 

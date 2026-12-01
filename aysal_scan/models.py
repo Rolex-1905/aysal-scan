@@ -81,6 +81,29 @@ class SecretType(str, Enum):
     PYPI_TOKEN = "PyPI Token"
     HIGH_ENTROPY = "High Entropy String"
     GENERIC = "Generic Secret"
+    SENTRY_TOKEN = "Sentry Auth Token"
+    NEWRELIC_KEY = "New Relic API Key"
+    MAILCHIMP_KEY = "Mailchimp API Key"
+    MAILGUN_KEY = "Mailgun API Key"
+    SQUARE_TOKEN = "Square Token"
+    BRAINTREE_TOKEN = "Braintree Access Token"
+    ATLASSIAN_TOKEN = "Atlassian API Token"
+    CIRCLECI_TOKEN = "CircleCI Token"
+    TERRAFORM_TOKEN = "Terraform Cloud Token"
+    PULUMI_TOKEN = "Pulumi Access Token"
+    GRAFANA_TOKEN = "Grafana Token"
+    GROQ_KEY = "Groq API Key"
+    REPLICATE_TOKEN = "Replicate API Token"
+    OPENROUTER_KEY = "OpenRouter API Key"
+    PERPLEXITY_KEY = "Perplexity API Key"
+    XAI_KEY = "xAI API Key"
+    LANGSMITH_KEY = "LangSmith API Key"
+    PINECONE_KEY = "Pinecone API Key"
+    DISCORD_BOT = "Discord Bot Token"
+    DROPBOX_TOKEN = "Dropbox Access Token"
+    AIRTABLE_TOKEN = "Airtable Token"
+    ASANA_TOKEN = "Asana Personal Access Token"
+    CONTENTFUL_TOKEN = "Contentful Token"
     CUSTOM = "Custom Rule"
 
 
@@ -118,12 +141,14 @@ class Finding(BaseModel):
     masked_value: str
     blast_radius: Optional[BlastRadiusResult] = None
     locations: list[Location] = Field(default_factory=list)
-    # v2 additions (all optional so old JSON/consumers keep working)
+    # Added in 1.1 (all optional so existing JSON consumers keep working)
     rule_id: Optional[str] = None
     tags: list[str] = Field(default_factory=list)
     risk_score: Optional[int] = None
     risk_factors: list[str] = Field(default_factory=list)
     in_head: Optional[bool] = None
+    cwe: list[str] = Field(default_factory=list)
+    owasp: Optional[str] = None
 
 
 class ScanReport(BaseModel):
@@ -139,8 +164,9 @@ class ScanReport(BaseModel):
     total_low: int
     total_info: int
     passed: bool
-    # v2 additions
-    schema_version: str = "2"
+    # Added in 1.1
+    schema_version: str = "1.1"
     scan_root: Optional[str] = None
     files_skipped: int = 0
+    baselined: int = 0
     warnings: list[str] = Field(default_factory=list)
