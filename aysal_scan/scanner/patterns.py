@@ -33,6 +33,9 @@ class SecretPattern:
     min_entropy: float = 0.0       # reject values below this Shannon entropy (0 = off)
     validator: Optional[Callable[[str], bool]] = None  # return False to reject a match
     adjust_severity: Optional[Callable[[str, Severity], Severity]] = None
+    # Lower-case substrings; the rule is only run on a file that contains at least one of them.
+    # Empty = always run. Derived automatically from a literal prefix of the regex (see below).
+    keywords: tuple[str, ...] = ()
 
 
 # ---------------------------------------------------------------------------
@@ -77,6 +80,8 @@ def is_placeholder_value(value: str) -> bool:
     """True for obvious dummy values: 'changeme', '<password>', 'xxxxxxxx', '${DB_PASS}'..."""
     v = value.strip().strip("'\"")
     low = v.lower()
+    if "EXAMPLE" in v:        # AWS documentation convention: AKIAIOSFODNN7EXAMPLE, ...wJalrXUt...EXAMPLEKEY
+        return True
     if low in GENERIC_DUMMY_VALUES:
         return True
     if low.startswith(tuple(p.lower() for p in _PLACEHOLDER_PREFIXES)):
@@ -102,13 +107,43 @@ def looks_like_code_reference(value: str) -> bool:
 # Per-rule validators / severity hooks
 # ---------------------------------------------------------------------------
 
+def _aws_example_severity(value: str, default: Severity) -> Severity:
+    """AWS's published sample key ids (``AKIAIOSFODNN7EXAMPLE`` ...) end in EXAMPLE: not credentials."""
+    return Severity.INFO if "EXAMPLE" in value else default
+
+
 def _openai_ok(value: str) -> bool:
     """Real OpenAI keys are random mixed-case strings. Lowercase kebab-case slugs
     (``sk-encryption-configuration-...``) have no uppercase letters and are rejected."""
     return any(ch.isupper() for ch in value[3:])
 
 
-_DB_URL_PARTS = re.compile(r"^[a-z0-9+]+://([^:@\s/]*):([^@\s]+)@([^\s/'\"?#]+)", re.IGNORECASE)
+_DB_SCHEME = re.compile(r"^[a-z0-9+]+://", re.IGNORECASE)
+
+
+def db_url_parts(value: str) -> Optional[tuple[str, int, int, str]]:
+    """Split ``scheme://user:password@host...`` into ``(user, password_start, password_end, host)``.
+
+    The password ends at the LAST ``@`` of the authority (the part before the first ``/``), so a
+    password that contains an unencoded ``@`` (``p@ss``) is handled. ``password_start`` and
+    ``password_end`` are offsets into ``value``. Returns None when the value has no password.
+    """
+    m = _DB_SCHEME.match(value)
+    if not m:
+        return None
+    start = m.end()
+    rest = value[start:]
+    slash = rest.find("/")
+    authority_end = slash if slash >= 0 else len(rest)
+    at = rest.rfind("@", 0, authority_end)
+    if at < 0:
+        return None
+    userinfo = rest[:at]
+    colon = userinfo.find(":")
+    if colon < 0:
+        return None
+    host = re.split(r"[?#]", rest[at + 1:authority_end], maxsplit=1)[0]
+    return userinfo[:colon], start + colon + 1, start + at, host
 _LOCAL_DB_HOSTS = (
     "localhost", "127.0.0.1", "0.0.0.0", "[::1]", "host.docker.internal",
     "db", "database", "postgres", "postgresql", "mysql", "mariadb", "mongo",
@@ -117,19 +152,18 @@ _LOCAL_DB_HOSTS = (
 
 
 def _db_url_ok(value: str) -> bool:
-    m = _DB_URL_PARTS.match(value)
-    if not m:
+    parts = db_url_parts(value)
+    if parts is None:
         return False
-    _user, password, _host = m.groups()
+    password = value[parts[1]:parts[2]]
     return not is_placeholder_value(password) and not re.search(r"[<>{}]|\$\{|\$\(", password)
 
 
 def _db_url_severity(value: str, default: Severity) -> Severity:
-    m = _DB_URL_PARTS.match(value)
-    if not m:
+    parts = db_url_parts(value)
+    if parts is None:
         return default
-    host = m.group(3).lower().split("@")[-1]
-    hostname = re.sub(r":\d+$", "", host)
+    hostname = re.sub(r":\d+$", "", parts[3].lower())
     if (
         hostname in _LOCAL_DB_HOSTS
         or hostname.endswith((".local", ".test", ".invalid", ".example"))
@@ -146,7 +180,48 @@ _B = r"(?<![A-Za-z0-9_])"      # left boundary for token-like prefixes
 _E = r"(?![A-Za-z0-9_])"       # right boundary
 
 
+_LEADING_SYNTAX = re.compile(r"^(?:\(\?[aiLmsux]+\)|\(\?<[!=][^()]*\))+")
+_LITERAL_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-:/@=~%")
+
+
+def derive_keywords(regex: str) -> tuple[str, ...]:
+    """A lower-case literal every match of ``regex`` must contain, or ``()`` when none is certain.
+
+    Only the plain literal text at the very start of the pattern (after inline flags and
+    look-behinds) is used, and only when the pattern has no top-level alternation. A character
+    followed by ``? * {`` is optional and is dropped. Searching the lower-cased file for this
+    literal is a superset test, so it can skip a rule but never miss a match.
+    """
+    body = _LEADING_SYNTAX.sub("", regex, count=1)
+    depth, in_class, i = 0, False, 0
+    while i < len(body):                       # top-level alternation => no single prefix
+        ch = body[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if in_class:
+            in_class = ch != "]"
+        elif ch == "[":
+            in_class = True
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        elif ch == "|" and depth == 0:
+            return ()
+        i += 1
+    prefix = ""
+    for ch in body:
+        if ch not in _LITERAL_CHARS:
+            if ch in "?*{" and prefix:
+                prefix = prefix[:-1]
+            break
+        prefix += ch
+    return (prefix.lower(),) if len(prefix) >= 3 else ()
+
+
 def _p(stype, regex, sev, rule_id, **kw) -> SecretPattern:
+    kw.setdefault("keywords", derive_keywords(regex))
     return SecretPattern(
         secret_type=stype, pattern=re.compile(regex), default_severity=sev, rule_id=rule_id, **kw
     )
@@ -155,9 +230,9 @@ def _p(stype, regex, sev, rule_id, **kw) -> SecretPattern:
 PATTERNS: list[SecretPattern] = [
     # --- Cloud ---------------------------------------------------------
     _p(SecretType.AWS_ACCESS_KEY, r"(?<![A-Z0-9])AKIA[0-9A-Z]{16}(?![A-Z0-9])",
-       Severity.CRITICAL, "aws-access-key-id"),
+       Severity.CRITICAL, "aws-access-key-id", adjust_severity=_aws_example_severity),
     _p(SecretType.AWS_ACCESS_KEY, r"(?<![A-Z0-9])ASIA[0-9A-Z]{16}(?![A-Z0-9])",
-       Severity.HIGH, "aws-temporary-access-key-id"),
+       Severity.HIGH, "aws-temporary-access-key-id", adjust_severity=_aws_example_severity),
     _p(SecretType.GCP_SERVICE_ACCOUNT, r'"type"\s*:\s*"service_account"',
        Severity.CRITICAL, "gcp-service-account"),
     _p(SecretType.AZURE_CLIENT_SECRET,
@@ -270,7 +345,7 @@ PATTERNS: list[SecretPattern] = [
        Severity.CRITICAL, "age-secret-key"),
     _p(SecretType.DATABASE_URL,
        r"(?i)(?<![A-Za-z0-9+])(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|rediss?|amqps?|mssql|sqlserver)"
-       r"://[^:@\s/]*:[^@\s]+@[^\s'\"]+",
+       r"://[^:@\s/]{0,128}:[^@\s]{1,512}@[^\s'\"]{1,512}",
        Severity.HIGH, "database-url", validator=_db_url_ok, adjust_severity=_db_url_severity),
     _p(SecretType.JWT,
        r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}",
@@ -278,10 +353,11 @@ PATTERNS: list[SecretPattern] = [
 
     # --- Generic assignments (heuristic; filtered for placeholders) ------
     _p(SecretType.GENERIC,
-       r"(?i)(?:password|passwd|pwd|secret|api[_-]?key|apikey|api[_-]?secret|access[_-]?token"
-       r"|auth[_-]?token|private[_-]?key|token|totp|signing[_-]?key|encryption[_-]?key)[\"']?\s*[:=]\s*[\"']?([A-Za-z0-9!@#$%^&*_+\-=./~:]{8,})[\"']?",
+       r"(?i)(?<!:)(?:password|passwd|pwd|secret|api[_-]?key|apikey|api[_-]?secret|access[_-]?token"
+       r"|auth[_-]?token|private[_-]?key|token|totp|signing[_-]?key|encryption[_-]?key)[\"']?\s*[:=]\s*[\"']?([A-Za-z0-9!@#$%^&*_+\-=./~:]{8,}+)(?!\()[\"']?",
        Severity.MEDIUM, "generic-secret-assignment", value_group=1, check_dummy=True,
-       min_entropy=2.8),
+       min_entropy=2.8,
+       keywords=("password", "passwd", "pwd", "secret", "key", "token", "totp")),
 ]
 
 # ---------------------------------------------------------------------------
@@ -289,6 +365,26 @@ PATTERNS: list[SecretPattern] = [
 # ---------------------------------------------------------------------------
 
 _custom_lock = threading.Lock()
+
+# Literals that EVERY match of these rules contains (checked against each regex above); used
+# only to skip a rule for files that cannot match it. See derive_keywords.
+_EXTRA_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "gcp-service-account": ("service_account",),
+    "azure-client-secret": ("secret",),
+    "github-token": ("ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"),
+    "sendgrid-api-key": ("sg.",),
+    "telegram-bot-token": (":aa",),
+    "mailchimp-api-key": ("-us",),
+    "square-token": ("sq0atp-", "sq0csp-"),
+    "terraform-cloud-token": (".atlasv1.",),
+    "grafana-token": ("glsa_", "glc_"),
+    "dropbox-access-token": ("sl.",),
+    "database-url": ("://",),
+}
+for _pat in PATTERNS:
+    if not _pat.keywords and _pat.rule_id in _EXTRA_KEYWORDS:
+        _pat.keywords = _EXTRA_KEYWORDS[_pat.rule_id]
+
 _CUSTOM_PATTERNS: list[SecretPattern] = []
 
 

@@ -30,6 +30,10 @@ import pathspec
 
 from aysal_scan.models import Finding, SecretType, Severity
 from aysal_scan.scanner.entropy import is_high_entropy_secret, shannon_entropy
+from aysal_scan.scanner.offline import aws_account_id
+from aysal_scan.scanner.archives import (
+    ArchiveLimits, is_archive_name, is_image_tar, iter_archive, iter_image,
+)
 from aysal_scan.scanner.patterns import (
     get_all_patterns,
     get_custom_patterns,
@@ -68,9 +72,17 @@ SKIP_FILE_NAMES: frozenset[str] = frozenset({
 SKIP_DIR_NAMES: frozenset[str] = frozenset({
     ".git", ".hg", ".svn", "node_modules", "bower_components", "__pycache__",
     ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox", ".nox", ".eggs",
-    ".venv", "venv", "virtualenv", "site-packages", "dist", "build", ".cache",
-    ".idea", ".vscode", ".terraform", ".next", ".nuxt", ".gradle", ".parcel-cache",
-    ".turbo", ".angular", ".dart_tool", "Pods", "vendor", "coverage", "htmlcov",
+    ".venv", "venv", "virtualenv", "site-packages", ".cache",
+    ".idea", ".vscode", ".terraform", ".gradle", ".parcel-cache",
+    ".turbo", ".angular", ".dart_tool",
+})
+
+# Directories that hold generated or third-party code but that real secrets DO end up in (a
+# committed ``dist/.env``, a ``vendor/config.php``). They are scanned, and every finding inside
+# is lowered one severity level and tagged ``build-artifact``, because such files are far more
+# often copies or samples than the project's own live configuration.
+GENERATED_DIR_NAMES: frozenset[str] = frozenset({
+    "dist", "build", "vendor", "coverage", "htmlcov", ".next", ".nuxt", "Pods",
 })
 
 # Multi-segment directory paths, matched as contiguous path *components*.
@@ -122,6 +134,9 @@ def load_ignore_patterns_for_root(root: Path) -> None:
     """Load ignore rules for ``root`` into thread-local state (replaces any previous state)."""
     _tls.spec = None
     _tls.prefix = ""
+    _tls.ignore_path = None
+    _tls.ignored = 0
+    _tls.hides = ()
     if _ignore_options["disabled"]:
         return
     root = Path(root).resolve()
@@ -133,12 +148,15 @@ def load_ignore_patterns_for_root(root: Path) -> None:
     except (OSError, UnicodeDecodeError):
         return
     _tls.spec = _build_spec(lines)
+    _tls.ignore_path = ignore_path
     base = ignore_path.resolve().parent
     try:
         rel = root.relative_to(base)
         _tls.prefix = "" if str(rel) == "." else rel.as_posix().rstrip("/") + "/"
     except ValueError:
         _tls.prefix = ""
+    _tls.hides = tuple(p for p in _SECRET_FILE_PROBES + _SOURCE_FILE_PROBES
+                       if _tls.spec.match_file(_tls.prefix + p))
 
 
 def _ignored_by_spec(rel_posix: str, is_dir: bool = False) -> bool:
@@ -146,7 +164,39 @@ def _ignored_by_spec(rel_posix: str, is_dir: bool = False) -> bool:
     if spec is None:
         return False
     path = getattr(_tls, "prefix", "") + rel_posix
-    return bool(spec.match_file(path + ("/" if is_dir else "")))
+    hit = bool(spec.match_file(path + ("/" if is_dir else "")))
+    if hit:
+        _tls.ignored = getattr(_tls, "ignored", 0) + 1
+    return hit
+
+
+# Names a sane ignore file never hides. If it does, the result of the scan cannot be trusted.
+_SECRET_FILE_PROBES = (".env", "config/.env.production", "credentials.json", "id_rsa", "config/secrets.yml")
+_SOURCE_FILE_PROBES = ("src/app.py", "main.py", "index.js")
+
+
+def ignore_warnings() -> list[str]:
+    """Warnings about the ignore file used by the most recent scan on this thread.
+
+    A repository you do not control can ship an ``AysalScanignore`` that hides its own secrets
+    (``*`` hides everything). Hidden paths are therefore always counted and reported, and a file
+    that hides names which normally hold secrets gets an explicit warning.
+    """
+    path = getattr(_tls, "ignore_path", None)
+    if path is None:
+        return []
+    out = []
+    n = getattr(_tls, "ignored", 0)
+    if n:
+        out.append(f"{n} path(s) were skipped because of the ignore file {path}")
+    hides = getattr(_tls, "hides", ())
+    if hides:
+        out.append(
+            f"WARNING: the ignore file {path} hides files that normally hold secrets or code "
+            f"({', '.join(hides)}). A clean result is not trustworthy for a repository you do not "
+            "control: re-run with --no-ignore-file."
+        )
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -234,12 +284,25 @@ _EXAMPLE_MARKERS = (".example", ".sample", ".template", ".dist", "-example", "_e
                     ".tmpl", ".tpl", ".default")
 
 
-def _context_adjust(file_path: str, severity: Severity) -> tuple[Severity, list[str]]:
-    """Example/template files are a classic source of false alarms: lower severity one level."""
+def _context_adjust(
+    file_path: str, severity: Severity, rel_path: Optional[str] = None
+) -> tuple[Severity, list[str]]:
+    """Example/template files and generated/vendored folders are classic sources of false
+    alarms: lower severity one level for each.
+
+    ``rel_path`` is the path relative to the scan root; it is used for the folder test so that
+    a parent folder of the scan root (``/home/me/build/project``) never counts.
+    """
+    tags: list[str] = []
     name = Path(file_path).name.lower()
     if name.startswith(("example", "sample")) or any(m in name for m in _EXAMPLE_MARKERS):
-        return severity.lowered(), ["example-file"]
-    return severity, []
+        severity = severity.lowered()
+        tags.append("example-file")
+    folders = Path(rel_path if rel_path is not None else file_path).parts[:-1]
+    if any(part in GENERATED_DIR_NAMES for part in folders):
+        severity = severity.lowered()
+        tags.append("build-artifact")
+    return severity, tags
 
 
 # ---------------------------------------------------------------------------
@@ -254,6 +317,65 @@ _TWILIO_AUTH_TOKEN_RE = re.compile(
     r'(?:TWILIO_AUTH_TOKEN|auth_token|authToken)\s*[:=]\s*["\']?'
     r'([a-fA-F0-9]{32})["\']?'
 )
+# Rules are skipped for a file that does not contain their literal keyword (see derive_keywords).
+# Switched off only by tests that prove the filter never changes a result.
+_PREFILTER = {"enabled": True}
+
+_CODE_EXTENSIONS = frozenset({
+    ".py", ".pyi", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".java", ".kt", ".scala", ".go",
+    ".rs", ".cs", ".swift", ".c", ".h", ".cpp", ".hpp", ".rb",
+})
+_IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def _is_code_reference_assignment(
+    file_path: str, line_before_key: str, before_value: str, value: str
+) -> bool:
+    """``token = b64encode(x)`` or ``private_key: PKCS7PrivateKeyTypes`` in a source file.
+
+    In code, a literal secret is a quoted string; an unquoted identifier is a variable, a function
+    name or a type annotation. Only applied to source-code file types (in ``.env`` or YAML an
+    unquoted word IS the value) and only when the assignment is not inside a string: a token in a
+    URL query inside a string literal (``"https://x.io/api?token=abc123..."``) is still reported.
+    """
+    if Path(file_path).suffix.lower() not in _CODE_EXTENSIONS:
+        return False
+    if any(q in line_before_key for q in "'\"`") or line_before_key.endswith(("?", "&")):
+        return False
+    if before_value.rstrip().endswith(("'", '"', "`")):
+        return False
+    return bool(_IDENTIFIER_RE.fullmatch(value))
+
+
+_AWS_SECRET_SHAPE_RE = re.compile(r"(?<![A-Za-z0-9/+_-])[A-Za-z0-9/+]{40}(?![A-Za-z0-9/+=_-])")
+_PAIR_DISTANCE = 2   # lines above/below an access key id searched for its secret
+
+
+def _nearby_aws_secret(lines: list[str], idx: int) -> Optional[str]:
+    """Find an AWS secret access key near the key id on line ``idx`` WITHOUT relying on a name.
+
+    A secret access key is 40 characters of random base64 text. To avoid pairing the key id with an
+    unrelated value (the pair is sent to AWS for verification) a candidate must be within
+    ``_PAIR_DISTANCE`` lines, mix upper case, lower case and digits, have high entropy, and not be
+    a hex digest such as a git commit id. The closest candidate wins.
+    """
+    for dist in range(_PAIR_DISTANCE + 1):
+        for j in dict.fromkeys((idx + dist, idx - dist)):
+            if not 0 <= j < len(lines):
+                continue
+            for m in _AWS_SECRET_SHAPE_RE.finditer(lines[j]):
+                tok = m.group()
+                if re.fullmatch(r"[0-9a-fA-F]{40}", tok):
+                    continue
+                if not (any(c.isdigit() for c in tok) and any(c.islower() for c in tok)
+                        and any(c.isupper() for c in tok)):
+                    continue
+                if shannon_entropy(tok) < 4.0 or is_placeholder_value(tok):
+                    continue
+                return tok
+    return None
+
+
 # A line carrying one of these markers is never reported (inline suppression). The Gitleaks and
 # detect-secrets markers are honoured too so existing code bases migrate without edits.
 ALLOW_MARKERS: tuple[str, ...] = (
@@ -365,6 +487,7 @@ def scan_content(
     commit_date: Optional[str] = None,
     _depth: int = 0,
     _entropy: bool = True,
+    rel_path: Optional[str] = None,
 ) -> tuple[list[Finding], dict[str, str]]:
     """Scan text and return ``(findings, raw_values)``.
 
@@ -382,6 +505,9 @@ def scan_content(
     paired_secrets: set[str] = set()       # secret halves already attached to an AWS key / Twilio SID
     line_spans: dict[int, list[tuple[int, int]]] = {}  # spans claimed by named rules, per line
     patterns = get_all_patterns()
+    if _PREFILTER["enabled"]:
+        lowered = content.lower()
+        patterns = [p for p in patterns if not p.keywords or any(k in lowered for k in p.keywords)]
 
     def real_line(idx: int) -> int:
         if line_map is not None and idx < len(line_map):
@@ -431,6 +557,9 @@ def scan_content(
 
                 if pat.check_dummy and (
                     is_placeholder_value(value) or looks_like_code_reference(value)
+                    or _is_code_reference_assignment(
+                        file_path, line[:match.start()],
+                        line[match.start():match.start(pat.value_group)], value)
                 ):
                     continue
                 if pat.min_entropy and shannon_entropy(value) < pat.min_entropy:
@@ -495,7 +624,7 @@ def scan_content(
                 if secret_id in seen_ids:
                     continue
 
-                severity, ctx_tags = _context_adjust(file_path, severity)
+                severity, ctx_tags = _context_adjust(file_path, severity, rel_path)
                 tags.extend(ctx_tags)
 
                 # ---- AWS: pair key id with a nearby secret access key ----
@@ -505,12 +634,23 @@ def scan_content(
                     if m:
                         raw = f"{value}:{m.group(1)}"
                         paired_secrets.add(m.group(1))
+                    else:
+                        near = _nearby_aws_secret(lines, idx)
+                        if near:
+                            raw = f"{value}:{near}"
+                            paired_secrets.add(near)
+                            tags.append("paired-by-proximity")
                 elif pat.secret_type == SecretType.TWILIO:
                     window = lines[max(0, idx - 5): idx + 6]
                     m = _TWILIO_AUTH_TOKEN_RE.search("\n".join(window))
                     if m:
                         raw = f"{value}:{m.group(1)}"
                         paired_secrets.add(m.group(1))
+
+                if pat.secret_type == SecretType.AWS_ACCESS_KEY:
+                    account = aws_account_id(value)
+                    if account:
+                        tags.append(f"aws-account:{account}")
 
                 add(
                     Finding(
@@ -543,7 +683,7 @@ def scan_content(
             secret_id = _secret_id(token)
             if secret_id in seen_ids:
                 continue
-            sev, ctx_tags = _context_adjust(file_path, Severity.INFO)
+            sev, ctx_tags = _context_adjust(file_path, Severity.INFO, rel_path)
             add(
                 Finding(
                     id=secret_id, secret_type=SecretType.HIGH_ENTROPY, severity=sev,
@@ -575,7 +715,7 @@ def scan_content(
                 sub_findings, sub_raw = scan_content(
                     rebuilt, file_path, line_map=[real_line(idx)],
                     commit_hash=commit_hash, commit_date=commit_date,
-                    _depth=1, _entropy=False,
+                    _depth=1, _entropy=False, rel_path=rel_path,
                 )
                 for sf in sub_findings:
                     if sf.id in seen_ids:
@@ -587,7 +727,8 @@ def scan_content(
         # The secret half of an AWS/Twilio credential is reported once, with its key/SID.
         drop = {
             f.id for f in findings
-            if f.secret_type == SecretType.HIGH_ENTROPY and raw_values.get(f.id) in paired_secrets
+            if f.secret_type in (SecretType.HIGH_ENTROPY, SecretType.GENERIC)
+            and raw_values.get(f.id) in paired_secrets
         }
         findings = [f for f in findings if f.id not in drop]
         for fid in drop:
@@ -607,6 +748,7 @@ class ScanStats:
     skipped_binary: int = 0
     skipped_symlinks: int = 0
     unreadable: int = 0
+    archives_scanned: int = 0
     notes: list[str] = field(default_factory=list)
 
     @property
@@ -627,6 +769,33 @@ class ScanStats:
         return out
 
 
+def _decode_bytes(data: bytes) -> Optional[str]:
+    """Decode file bytes to text, or return None when the file is really binary.
+
+    Windows PowerShell's ``>`` redirection and many editors write UTF-16, whose ASCII characters
+    are separated by NUL bytes; treating every NUL as "binary" hides secrets in such files. A BOM
+    (byte-order mark) names the encoding exactly; without one, UTF-16 is recognised by NULs
+    appearing in every other byte and the decoded text being printable.
+    """
+    head = data[:8192]
+    if head.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
+        return data.decode("utf-32", errors="ignore")
+    if head.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return data.decode("utf-16", errors="ignore")
+    if head.startswith(b"\xef\xbb\xbf"):
+        return data.decode("utf-8-sig", errors="ignore")
+    if b"\x00" not in head:
+        return data.decode("utf-8", errors="ignore")
+    even, odd = head[0::2], head[1::2]
+    for codec, zeros, other in (("utf-16-le", odd, even), ("utf-16-be", even, odd)):
+        if len(zeros) >= 4 and zeros.count(0) >= 0.6 * len(zeros) and other.count(0) == 0:
+            text = data.decode(codec, errors="ignore")
+            printable = sum(ch.isprintable() or ch in "\n\r\t" for ch in text[:4096])
+            if text and printable / len(text[:4096]) >= 0.9:
+                return text
+    return None
+
+
 def _read_text(path: Path, max_size: int, stats: ScanStats) -> Optional[str]:
     try:
         size = path.stat().st_size
@@ -634,15 +803,14 @@ def _read_text(path: Path, max_size: int, stats: ScanStats) -> Optional[str]:
             stats.skipped_large += 1
             return None
         with open(path, "rb") as fh:
-            head = fh.read(8192)
-            if b"\x00" in head:
-                stats.skipped_binary += 1
-                return None
-            data = head + fh.read()
-        return data.decode("utf-8", errors="ignore")
+            data = fh.read()
     except OSError:
         stats.unreadable += 1
         return None
+    text = _decode_bytes(data)
+    if text is None:
+        stats.skipped_binary += 1
+    return text
 
 
 def scan_file(file_path: Path, max_file_size: int = DEFAULT_MAX_FILE_SIZE):
@@ -653,7 +821,7 @@ def scan_file(file_path: Path, max_file_size: int = DEFAULT_MAX_FILE_SIZE):
     text = _read_text(file_path, max_file_size, stats)
     if text is None:
         return [], {}
-    return scan_content(text, str(file_path))
+    return scan_content(text, str(file_path), rel_path=file_path.name)
 
 
 def _init_worker(custom_patterns) -> None:
@@ -666,7 +834,7 @@ def _scan_chunk(args):
 
     Returns one tuple per file: (path, large, binary, unreadable, findings, raw_values).
     """
-    paths, max_size = args
+    paths, max_size, root = args
     out = []
     for path in paths:
         st = ScanStats()
@@ -674,7 +842,11 @@ def _scan_chunk(args):
         if text is None:
             out.append((path, st.skipped_large, st.skipped_binary, st.unreadable, [], {}))
         else:
-            findings, raw = scan_content(text, path)
+            try:
+                rel = Path(path).relative_to(root).as_posix()
+            except ValueError:
+                rel = Path(path).name
+            findings, raw = scan_content(text, path, rel_path=rel)
             out.append((path, 0, 0, 0, findings, raw))
     return out
 
@@ -688,11 +860,48 @@ def resolve_jobs(jobs: Optional[int], n_files: int, threshold: int = PARALLEL_TH
     return max(1, int(jobs))
 
 
+def scan_archive_ex(path: Path, limits: Optional[ArchiveLimits] = None, image: Optional[bool] = None):
+    """Scan the inside of one archive or Docker/OCI image tarball (nothing is extracted to disk).
+
+    Returns ``(findings, raw_values, members_scanned, notes)``. ``image=None`` auto-detects an
+    image tarball. A finding's ``file_path`` reads ``archive!/member`` (or ``image!layerN!/file``).
+    """
+    path = Path(path)
+    if image is None:
+        image = is_image_tar(path)
+    state, members = (iter_image if image else iter_archive)(path, limits)
+    findings: list[Finding] = []
+    raw_values: dict[str, str] = {}
+    scanned = 0
+    for display, data in members:
+        text = _decode_bytes(data)
+        if text is None:
+            continue
+        inner = display.rsplit("!/", 1)[-1] if "!/" in display else ""
+        if inner and _should_skip(Path(inner)):
+            continue
+        f, r = scan_content(text, display, rel_path=inner or display)
+        findings.extend(f)
+        raw_values.update(r)
+        scanned += 1
+    notes = list(state.notes)
+    if state.stopped:
+        notes.append(f"{path.name}: stopped reading ({state.stopped}); the rest was not scanned")
+    if state.skipped_large:
+        notes.append(f"{path.name}: {state.skipped_large} member(s) skipped: larger than the size limit")
+    if state.skipped_encrypted:
+        notes.append(f"{path.name}: {state.skipped_encrypted} encrypted member(s) could not be read")
+    if state.unreadable:
+        notes.append(f"{path.name}: {state.unreadable} member(s) or archive(s) could not be read")
+    return findings, raw_values, scanned, notes
+
+
 def scan_directory_ex(
     directory: Path,
     max_file_size: int = DEFAULT_MAX_FILE_SIZE,
     jobs: Optional[int] = None,
     parallel_threshold: int = PARALLEL_THRESHOLD,
+    scan_archives: bool = False,
 ):
     """Scan a directory tree. Returns (findings, raw_values, ScanStats).
 
@@ -705,6 +914,7 @@ def scan_directory_ex(
     stats = ScanStats()
 
     candidates: list[str] = []
+    archives: list[Path] = []
     for root, dirs, files in os.walk(directory, followlinks=False):
         root_path = Path(root)
         rel_root = root_path.relative_to(directory)
@@ -721,6 +931,10 @@ def scan_directory_ex(
             if is_link:
                 stats.skipped_symlinks += 1
                 continue
+            if scan_archives and is_archive_name(fname):
+                if not _ignored_by_spec((rel_root / fname).as_posix()):
+                    archives.append(fpath)
+                continue
             if _should_skip(rel_root / fname):
                 continue
             candidates.append(str(fpath))
@@ -729,7 +943,7 @@ def scan_directory_ex(
     results = None
     if workers > 1 and len(candidates) > 1:
         size = max(10, len(candidates) // (workers * 8))
-        chunks = [(candidates[i:i + size], max_file_size) for i in range(0, len(candidates), size)]
+        chunks = [(candidates[i:i + size], max_file_size, str(directory)) for i in range(0, len(candidates), size)]
         try:
             # "spawn" (not fork): the CLI runs this while a progress-spinner thread is alive, and
             # forking a multi-threaded process can deadlock. Spawn is also the Windows default.
@@ -746,7 +960,7 @@ def scan_directory_ex(
                 f"Parallel scanning was unavailable ({type(exc).__name__}); scanned with one process."
             )
     if results is None:
-        results = _scan_chunk((candidates, max_file_size))
+        results = _scan_chunk((candidates, max_file_size, str(directory)))
 
     findings: list[Finding] = []
     raw_values: dict[str, str] = {}
@@ -758,6 +972,13 @@ def scan_directory_ex(
             stats.files_scanned += 1
         findings.extend(f)
         raw_values.update(r)
+    for archive in archives:
+        f, r, members, notes = scan_archive_ex(archive)
+        findings.extend(f)
+        raw_values.update(r)
+        stats.files_scanned += members
+        stats.archives_scanned += 1
+        stats.notes.extend(notes)
     return findings, raw_values, stats
 
 

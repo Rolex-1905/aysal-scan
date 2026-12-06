@@ -416,13 +416,14 @@ def test_aws_secret_key_before_the_key_id_is_also_paired():
     assert [x.secret_type for x in f] == [SecretType.AWS_ACCESS_KEY]
 
 
-@pytest.mark.parametrize("line", [
-    "token=9f86d081884c7d659a2feaa0c55ad015",
-    "totp=JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP",
-    "https://x.io/cb?token=aB3dE5gH7jK9mN1p",
+@pytest.mark.parametrize("line,name", [
+    ("token=9f86d081884c7d659a2feaa0c55ad015", "x.py"),
+    ("totp=JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP", "x.env"),     # unquoted identifier-like value is a variable in .py
+    ("https://x.io/cb?token=aB3dE5gH7jK9mN1p", "x.py"),
+    ('url = "https://x.io/cb?token=aB3dE5gH7jK9mN1p"', "x.py"),
 ])
-def test_hex_base32_and_query_string_tokens_are_found_by_context(line):
-    assert SecretType.GENERIC in types(scan_content(line, "x.py")[0])
+def test_hex_base32_and_query_string_tokens_are_found_by_context(line, name):
+    assert SecretType.GENERIC in types(scan_content(line, name)[0])
 
 
 @pytest.mark.parametrize("line", [

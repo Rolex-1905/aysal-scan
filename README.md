@@ -50,6 +50,12 @@ aysal-scan scan . --no-blast-radius        # offline: no API calls
 aysal-scan scan --staged                   # pre-commit: only the lines being added
 aysal-scan scan --commits 20               # last 20 commits of this branch
 aysal-scan scan --full-history             # every commit on every branch and tag
+aysal-scan scan --full-history --include-unreachable   # also commits no branch reaches (deleted branch, force-push)
+aysal-scan scan --since origin/main        # only the commits a pull request adds (fast CI scans)
+aysal-scan scan ./release --archives       # also look inside zip/jar/whl/tar files
+aysal-scan scan app.tar                    # a container image: docker save myimage -o app.tar
+aysal-scan verifiers                       # audit every network request verification can make
+aysal-scan rules                           # list every detection rule
 aysal-scan scan https://github.com/org/repo --full-history
 aysal-scan scan . --report sarif -o results.sarif
 aysal-scan ui                              # guided interactive mode
@@ -62,7 +68,8 @@ By default, Aysal-Scan makes **read-only** requests to each provider (for exampl
 it still works. This can appear in the credential owner's audit logs and may require authorization
 when you scan **someone else's** repository (e.g. a client engagement). Use `--no-blast-radius`
 (or `AYSAL_SCAN_NO_VERIFY=1`) when you are not authorised to use the credentials. Checks are
-read-only, rate-limited per provider and time-limited. A bad-format or unverifiable value is never
+read-only, rate-limited per provider and time-limited. The one exception is a Slack webhook, which can only be
+tested by POSTing an empty message to it: that check is **off unless you pass `--verify-slack-webhooks`**. A bad-format or unverifiable value is never
 reported as "active".
 
 ## Speed
@@ -94,6 +101,7 @@ pass/fail always considers every finding. `--no-fail` suppresses exit `1`, never
 | Verified **live with admin-level privileges** | Raised to `CRITICAL` |
 | Checker says it is harmless by design (expired JWT, Supabase `anon` key, test-mode Stripe key) | Lowered to `LOW` |
 | Example/template file (`.env.example`, `*.sample`) | One level lower |
+| Inside a `build/`, `dist/`, `vendor/`, `coverage/` or `.next/` folder (tag `build-artifact`) | One level lower |
 | Local/dev-looking database host | `MEDIUM` instead of `HIGH` |
 | Could not verify (rate limit, network, unsupported provider) | Unchanged, tagged `unverified` |
 
@@ -167,7 +175,7 @@ aysal-scan scan . --baseline .aysal-baseline.json           # from now on only N
 The baseline stores finding ids and masked metadata, never secrets. Edit it to add a `note` and an
 `expires` date to any entry: when an entry expires its finding is reported again, so accepted risk cannot be
 forgotten. Entries that no longer match anything are reported as stale; remove them with
-`--write-baseline FILE --prune-baseline`. Baselined findings are not verified over the network and are not
+`--write-baseline FILE --prune-baseline`. The baseline records every finding, whatever `--min-severity` displays. Baselined findings are not verified over the network and are not
 counted in totals (the report shows how many were accepted). Set `baseline = "path"` in `aysal-scan.toml`
 to make it the default.
 
@@ -213,8 +221,11 @@ tests/fixtures/
 !important/secrets-to-keep-scanning.env
 ```
 
-By default Aysal-Scan skips lock files, build output, `node_modules`, virtualenvs (detected by
-`pyvenv.cfg`), binaries, files over 5 MB and symlinks, and **reports how many it skipped**. It does
+By default Aysal-Scan skips lock files, `node_modules`, virtualenvs (detected by `pyvenv.cfg`), caches,
+binaries, files over 5 MB and symlinks, and **reports how many it skipped**. Generated or vendored folders
+(`build/`, `dist/`, `vendor/`, `coverage/`, `.next/`) are **scanned**, because real secrets get committed
+there too; findings inside them are lowered one severity level and tagged `build-artifact`. Text files in
+UTF-16, UTF-32 or UTF-8-with-BOM (what PowerShell's `>` writes) are decoded and scanned, not skipped. It does
 **not** skip `logs/`, `bin/`, `env/` or `tmp/`, because real secrets live there.
 
 ## Scanning untrusted repositories
@@ -312,6 +323,26 @@ regression guard, **not** evidence of superiority.
 - Passphrase-style passwords made of letters only are skipped by the code-reference filter.
 - A JWT's signature, and GCP/Azure credentials, cannot be verified without using them.
 - `AysalScanignore` is read from the working tree for historical commits as well.
+- **Archives and container images** are read in memory, never extracted. `--archives` opens zip, jar, war, whl,
+  nupkg, tar, tgz and tar.gz/bz2/xz files found in a tree (an archive named directly is always opened). An image
+  tarball (`docker save`, or an OCI layout) is detected automatically: every file of every layer is scanned, and
+  so is the image config, where `ENV` and build arguments (a common leak) live. Findings are located as
+  `app.tar!layer2!/app/.env`. Limits stop decompression bombs: 5 MB per member, 20,000 members and 256 MB per archive
+  (500,000 members and 4 GB for an image), nesting depth 2 (3 for an image); skipped or unreadable members are reported.
+  Encrypted members cannot be read and are counted. Not exercised against a real `docker save` by the maintainers.
+- `--since REF` scans only the commits after REF (`REF..HEAD`): in a pull request, `--since origin/main` checks just
+  what the PR adds, in seconds. In CI use `fetch-depth: 0` so REF exists.
+- `aysal-scan verifiers` lists every provider request verification can make (method and endpoint), built from the
+  real code; a test enforces that every verifier that is on by default is read-only.
+- `--include-unreachable` reads commits that no branch, tag or stash reaches (`git fsck`); a secret deleted by
+  force-push or a removed branch is still in the object store and on every earlier clone or fork. It is slower, so it is
+  opt-in; findings only seen there are tagged `unreachable-commit`.
+- An `AysalScanignore` can hide secrets. Every path it hides is counted in the report, and a file that hides
+  names such as `.env` or `src/app.py` triggers a warning. Use `--no-ignore-file` for repositories you do not control.
+- AWS key ids carry the account number; the report tags it (`aws-account:123456789012`) with no network call.
+- UTF-16 files are scanned in the working tree, but git reports them as binary, so history scans cannot read them.
+- AWS key ids are paired with a secret access key found within two lines (any variable name); if the secret is
+  further away it is reported separately and the key cannot be verified.
 - History scans examine added lines; secrets that only existed in deleted files are found via the
   commit that added them, but secrets in binary files are not.
 

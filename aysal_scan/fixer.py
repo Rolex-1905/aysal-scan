@@ -23,12 +23,12 @@ from typing import Optional
 from aysal_scan.models import Finding, SecretType
 from aysal_scan.remediation import remediation_for
 from aysal_scan.scanner.file_scanner import _pem_block, _secret_id
+from aysal_scan.scanner.patterns import db_url_parts
 
 DEFAULT_REPLACEMENT = "REDACTED_BY_AYSAL_SCAN"
 PEM_PLACEHOLDER = "-----REDACTED PRIVATE KEY-----"
 _PEM_HEADER = re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED |PGP )?PRIVATE KEY(?: BLOCK)?-----")
 _PEM_INLINE = re.compile(r"-----BEGIN [^-]*PRIVATE KEY[^-]*-----.*?-----END [^-]*PRIVATE KEY[^-]*-----")
-_DB_PASSWORD = re.compile(r"^([a-z0-9+]+://[^:@\s/]*:)([^@\s]+)(@.*)$", re.IGNORECASE)
 
 
 @dataclass
@@ -74,9 +74,9 @@ def _replace_needle(text: str, needle: str, finding: Finding, replacement: str) 
     if not count:
         return text, 0
     if finding.secret_type == SecretType.DATABASE_URL:
-        m = _DB_PASSWORD.match(needle)
-        if m:  # keep user/host readable; redact only the password
-            return text.replace(needle, m.group(1) + replacement + m.group(3)), count
+        parts = db_url_parts(needle)
+        if parts:  # keep user/host readable; redact only the password
+            return text.replace(needle, needle[:parts[1]] + replacement + needle[parts[2]:]), count
     return text.replace(needle, replacement), count
 
 

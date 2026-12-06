@@ -159,9 +159,11 @@ class HistoryResult:
     warnings: list[str] = field(default_factory=list)
 
 
-def _iter_commits(repo: git.Repo, n_commits: Optional[int], all_refs: bool):
+def _iter_commits(repo: git.Repo, n_commits: Optional[int], all_refs: bool, since: Optional[str] = None):
     """Return (commits oldest->newest, more_history_exists)."""
     try:
+        if since is not None:
+            return list(repo.iter_commits(f"{since}..HEAD", topo_order=True, reverse=True)), False
         if n_commits:
             newest_first = list(repo.iter_commits(max_count=n_commits + 1, topo_order=True))
             more = len(newest_first) > n_commits
@@ -203,12 +205,13 @@ def _scan_commits_gitpython(
     n_commits: Optional[int] = None,
     all_refs: bool = False,
     max_seconds: Optional[float] = None,
+    since: Optional[str] = None,
 ) -> HistoryResult:
     repo = _open_repo(Path(repo_path))
     result = HistoryResult()
     try:
         load_ignore_patterns_for_root(_repo_root(repo))
-        commits, more = _iter_commits(repo, n_commits, all_refs)
+        commits, more = _iter_commits(repo, n_commits, all_refs, since)
         result.partial_history = more
         started = time.monotonic()
         by_id: dict[str, Finding] = {}
@@ -318,8 +321,39 @@ def _accumulate(result: "HistoryResult", by_id: dict, findings: list, raw_values
             ))
 
 
+def _unreachable_commits(root: Path) -> list[str]:
+    """Full hashes of commits no branch, tag or stash reaches that git has not yet garbage-collected.
+
+    This is where a leaked secret lives after a force-push or a deleted branch: the commit is gone
+    from every ref but is still in the object store (and on any clone or fork made before).
+    """
+    out = subprocess.run(
+        ["git", "-C", str(root), "fsck", "--unreachable", "--no-reflogs", "--no-progress"],
+        capture_output=True, text=True, timeout=600,
+    )
+    shas = []
+    for line in out.stdout.splitlines():
+        parts = line.split()
+        if len(parts) == 3 and parts[0] == "unreachable" and parts[1] == "commit":
+            shas.append(parts[2])
+    return shas
+
+
+def check_ref(repo_path: Path, ref: str) -> None:
+    """Raise ValueError unless ``ref`` names a commit in the repository (also blocks option injection)."""
+    if not ref or ref.startswith("-"):
+        raise ValueError(f"'{ref}' is not a valid git reference")
+    out = subprocess.run(
+        ["git", "-C", str(repo_path), "rev-parse", "--verify", "--quiet", "--end-of-options", f"{ref}^{{commit}}"],
+        capture_output=True, text=True, timeout=60,
+    )
+    if out.returncode != 0:
+        raise ValueError(f"'{ref}' is not a commit in this repository (fetch it first, e.g. in CI use fetch-depth: 0)")
+
+
 def _scan_commits_stream(
     repo_path: Path, n_commits: Optional[int], all_refs: bool, max_seconds: Optional[float],
+    include_unreachable: bool = False, since: Optional[str] = None,
 ) -> "HistoryResult":
     if _git_version() < _MIN_GIT:
         raise _FastPathUnavailable("git is older than 2.31")
@@ -342,13 +376,25 @@ def _scan_commits_stream(
                "--topo-order", "-p", "-U0", "--no-color", "--no-ext-diff",
                "--diff-merges=first-parent",
                f"--format={_RECORD_START}%H{_FIELD_SEP}%cs"]
-        if n_commits:
+        unreachable_short: set[str] = set()
+        if since is not None:
+            cmd.append(f"{since}..HEAD")
+        elif n_commits:
             cmd += ["-n", str(n_commits)]
             total = subprocess.run(["git", "-C", str(root), "rev-list", "--count", "HEAD"],
                                    capture_output=True, text=True, timeout=120).stdout.strip()
             result.partial_history = total.isdigit() and int(total) > n_commits
         elif all_refs:
             cmd.append("--all")
+            if include_unreachable:
+                cmd.append("--reflog")
+                try:
+                    unreachable = _unreachable_commits(root)
+                except (subprocess.SubprocessError, OSError) as exc:
+                    unreachable = []
+                    result.warnings.append(f"Could not list unreachable commits ({type(exc).__name__}).")
+                cmd += unreachable
+                unreachable_short = {sha[:7] for sha in unreachable}
 
         env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
@@ -398,6 +444,15 @@ def _scan_commits_stream(
         elif proc.returncode != 0:
             raise _FastPathUnavailable(f"git log failed ({proc.returncode}): {err.strip()[:200]}")
 
+        for f in result.findings:
+            if f.commit_hash in unreachable_short and not f.locations:
+                f.tags.append("unreachable-commit")
+        if unreachable_short:
+            result.warnings.append(
+                f"Included {len(unreachable_short)} unreachable commit(s) (deleted branches, "
+                "force-pushes). Findings only found there are tagged 'unreachable-commit': no "
+                "branch contains them, but they still exist for anyone who cloned earlier."
+            )
         _annotate_in_head(repo, result.findings, result.raw_values)
         return result
     finally:
@@ -409,16 +464,21 @@ def scan_commits_ex(
     n_commits: Optional[int] = None,
     all_refs: bool = False,
     max_seconds: Optional[float] = None,
+    include_unreachable: bool = False,
+    since: Optional[str] = None,
 ) -> "HistoryResult":
     """Scan commit history (oldest first). Uses a single streaming ``git log -p`` when possible
     and falls back to the GitPython implementation otherwise. Set the environment variable
     ``AYSAL_SCAN_GIT_BACKEND=gitpython`` to force the fallback."""
+    if since is not None:
+        check_ref(Path(repo_path), since)
     if os.environ.get("AYSAL_SCAN_GIT_BACKEND", "").lower() != "gitpython":
         try:
-            return _scan_commits_stream(Path(repo_path), n_commits, all_refs, max_seconds)
+            return _scan_commits_stream(Path(repo_path), n_commits, all_refs, max_seconds,
+                                        include_unreachable, since)
         except _FastPathUnavailable:
             pass
-    return _scan_commits_gitpython(Path(repo_path), n_commits, all_refs, max_seconds)
+    return _scan_commits_gitpython(Path(repo_path), n_commits, all_refs, max_seconds, since)
 
 
 def scan_commits(repo_path: Path, n_commits: Optional[int] = None, all_refs: bool = False):

@@ -21,7 +21,8 @@ pytest            # must pass; coverage gate is 80%
    `is_active=None`, never `True`.
 3. **Only an HTTP 200 means "active".** Use `BaseChecker.classify_status` in every checker.
 4. **Escape untrusted text** (`rich.markup.escape`, `html.escape`) before it reaches any output.
-5. **Verification is read-only** and goes only to the provider the secret's format identifies.
+5. **Verification is read-only** and goes only to the provider the secret's format identifies. A checker whose
+   request cannot be a pure read must be opt-in (see the Slack webhook checker).
 6. **Test fixtures must not be real credentials.** Build realistic-looking ones at runtime
    (`"sk_live_" + "a1B2c3D4" * 3`) so GitHub push protection does not block the push.
 7. Do not claim anything in the README that a test does not demonstrate.

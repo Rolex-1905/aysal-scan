@@ -36,7 +36,8 @@ from rich.table import Table
 from rich.progress import BarColumn, Progress, SpinnerColumn, TextColumn, TimeElapsedColumn
 
 from aysal_scan import __version__
-from aysal_scan.blast_radius import NETWORK_SECRET_TYPES, run_blast_radius_concurrent
+from aysal_scan.scanner.archives import is_archive_name
+from aysal_scan.blast_radius import configure_verification, needs_network, run_blast_radius_concurrent
 from aysal_scan.baseline import BaselineError, apply_baseline, load_baseline, write_baseline
 from aysal_scan.compliance import apply_compliance
 from aysal_scan.config import ConfigError, compile_rules, find_config, load_config
@@ -51,6 +52,8 @@ from aysal_scan.scanner.file_scanner import (
     DEFAULT_MAX_FILE_SIZE,
     ScanStats,
     configure_ignore,
+    ignore_warnings,
+    scan_archive_ex,
     scan_directory_ex,
     scan_file,
 )
@@ -190,6 +193,9 @@ class ScanOptions:
     verbose: bool = False
     max_file_size: int = DEFAULT_MAX_FILE_SIZE
     max_history_seconds: Optional[float] = None
+    include_unreachable: bool = False
+    since: Optional[str] = None
+    archives: bool = False
     jobs: int = 0                       # 0 = automatic
     baseline: Optional[str] = None
     write_baseline: Optional[str] = None
@@ -222,14 +228,19 @@ def _run_scan(target: Path, opts: ScanOptions) -> None:
             progress.update(task, description="[cyan]Scanning staged changes")
             findings, raw_values, files_scanned = scan_staged(target)
 
-        elif opts.mode in ("commits", "full_history"):
+        elif opts.mode in ("commits", "full_history", "since"):
             progress.update(task, description="[cyan]Scanning git history (this can take a while)")
-            history = scan_commits_ex(
-                target,
-                n_commits=opts.commits if opts.mode == "commits" else None,
-                all_refs=opts.mode == "full_history",
-                max_seconds=opts.max_history_seconds,
-            )
+            try:
+                history = scan_commits_ex(
+                    target,
+                    n_commits=opts.commits if opts.mode == "commits" else None,
+                    all_refs=opts.mode == "full_history",
+                    max_seconds=opts.max_history_seconds,
+                    include_unreachable=opts.include_unreachable,
+                    since=opts.since if opts.mode == "since" else None,
+                )
+            except ValueError as exc:
+                _fail(str(exc))
             findings, raw_values = history.findings, history.raw_values
             files_scanned, commits_scanned = history.files_changed, history.commits_scanned
             warnings.extend(history.warnings)
@@ -239,6 +250,11 @@ def _run_scan(target: Path, opts: ScanOptions) -> None:
                     "not checked. Use --full-history to scan everything."
                 )
 
+        elif target.is_file() and is_archive_name(target.name):
+            progress.update(task, description="[cyan]Scanning archive")
+            findings, raw_values, files_scanned, notes = scan_archive_ex(target)
+            warnings.extend(notes)
+
         elif target.is_file():
             progress.update(task, description="[cyan]Scanning file")
             findings, raw_values = scan_file(target, opts.max_file_size)
@@ -246,10 +262,12 @@ def _run_scan(target: Path, opts: ScanOptions) -> None:
 
         else:
             progress.update(task, description="[cyan]Scanning files")
-            findings, raw_values, stats = scan_directory_ex(target, opts.max_file_size, jobs=opts.jobs)
+            findings, raw_values, stats = scan_directory_ex(
+                target, opts.max_file_size, jobs=opts.jobs, scan_archives=opts.archives)
             files_scanned, files_skipped = stats.files_scanned, stats.files_skipped
             warnings.extend(stats.warnings())
 
+        warnings.extend(ignore_warnings())
         findings = deduplicate(findings)
 
         suppressed = {x.strip() for x in opts.allow_list.split(",") if x.strip()}
@@ -272,7 +290,7 @@ def _run_scan(target: Path, opts: ScanOptions) -> None:
             warnings.extend(base_result.warnings())
 
         if not opts.no_blast_radius and findings:
-            network = sum(1 for f in findings if f.secret_type in NETWORK_SECRET_TYPES)
+            network = sum(1 for f in findings if needs_network(f))
             if network:
                 status.print(
                     f"[dim]Verifying {network} credential(s) with their providers "
@@ -318,7 +336,7 @@ def _run_scan(target: Path, opts: ScanOptions) -> None:
 
     if opts.write_baseline:
         total, new = write_baseline(
-            Path(opts.write_baseline), shown, existing=baseline_entries,
+            Path(opts.write_baseline), findings, existing=baseline_entries,
             root=target if target.is_dir() else target.parent, prune=opts.prune_baseline,
             present_ids=present_ids,
         )
@@ -396,9 +414,25 @@ def scan(
     staged: bool = typer.Option(False, "--staged", help="Scan only the lines being added in staged changes"),
     commits: Optional[int] = typer.Option(None, "--commits", help="Scan the last N commits of the current branch"),
     full_history: bool = typer.Option(False, "--full-history", help="Scan every commit on every branch/tag"),
+    since: Optional[str] = typer.Option(
+        None, "--since", metavar="REF",
+        help="Scan only commits after REF up to HEAD (e.g. --since origin/main for a pull request); fast CI scans",
+    ),
+    archives: bool = typer.Option(
+        False, "--archives",
+        help="Also look inside zip/jar/whl/tar archives found in the tree (read in memory, size-limited)",
+    ),
+    include_unreachable: bool = typer.Option(
+        False, "--include-unreachable",
+        help="With --full-history: also scan commits no branch reaches (deleted branches, force-pushes, reflog); slower",
+    ),
     no_blast_radius: bool = typer.Option(
         False, "--no-blast-radius", envvar="AYSAL_SCAN_NO_VERIFY",
         help="Do not verify credentials with their providers (offline mode)",
+    ),
+    verify_slack_webhooks: bool = typer.Option(
+        False, "--verify-slack-webhooks", envvar="AYSAL_SCAN_VERIFY_SLACK_WEBHOOKS",
+        help="Also check found Slack webhook URLs by POSTing an empty message (a write-type request; off by default)",
     ),
     format: str = typer.Option("terminal", "--report", help="Report format: terminal | json | html | sarif | markdown"),
     output: Optional[str] = typer.Option(None, "--output", "-o", help="Write the report to this file"),
@@ -417,7 +451,7 @@ def scan(
     max_file_size: float = typer.Option(5.0, "--max-file-size", help="Skip files larger than this many MB"),
     max_time: Optional[float] = typer.Option(None, "--max-time", help="Stop a history scan after this many seconds"),
     baseline: Optional[str] = typer.Option(None, "--baseline", help="Baseline file of accepted findings; only NEW findings alert"),
-    write_baseline: Optional[str] = typer.Option(None, "--write-baseline", help="Write/merge the displayed findings into this baseline file and exit 0"),
+    write_baseline: Optional[str] = typer.Option(None, "--write-baseline", help="Write/merge ALL findings (whatever --min-severity shows) into this baseline file and exit 0"),
     prune_baseline: bool = typer.Option(False, "--prune-baseline", help="With --write-baseline: drop entries that no longer match anything"),
     jobs: int = typer.Option(0, "--jobs", "-j", help="Worker processes for large directory scans (0 = automatic, 1 = single process)"),
 ) -> None:
@@ -445,8 +479,10 @@ def scan(
         _fail(f"--report: invalid value {format!r}. Choose one of: {', '.join(VALID_FORMATS)}")
     _parse_severity(min_severity, "--min-severity")
     _parse_fail_on(fail_on)
-    if sum([staged, full_history, commits is not None]) > 1:
-        _fail("Choose only one of --staged, --commits and --full-history")
+    if sum([staged, full_history, commits is not None, since is not None]) > 1:
+        _fail("Choose only one of --staged, --commits, --since and --full-history")
+    if include_unreachable and not full_history:
+        _fail("--include-unreachable needs --full-history")
     if commits is not None and commits < 1:
         _fail("--commits must be 1 or greater")
     if staged and _is_git_url(path):
@@ -461,9 +497,11 @@ def scan(
         _fail(f"--ignore-file: file not found: {ignore_file}")
 
     configure_ignore(Path(ignore_file) if ignore_file else None, no_ignore_file)
+    configure_verification(slack_webhooks=verify_slack_webhooks)
 
     mode = (
         "staged" if staged
+        else "since" if since is not None
         else "full_history" if full_history
         else "commits" if commits is not None
         else "directory"
@@ -474,6 +512,7 @@ def scan(
         min_severity=min_severity, fail_on=fail_on, no_fail=no_fail, allow_list=allow_list,
         sarif_baseline=sarif_baseline, verbose=verbose,
         max_file_size=int(max_file_size * 1024 * 1024), max_history_seconds=max_time, jobs=jobs,
+        include_unreachable=include_unreachable, since=since, archives=archives,
         baseline=baseline, write_baseline=write_baseline, prune_baseline=prune_baseline,
     )
 
@@ -839,6 +878,57 @@ def _main(
 ) -> None:
     """Find leaked secrets in git repositories and measure what each one can access."""
     _make_streams_safe()
+
+
+@app.command()
+def verifiers(
+    json_out: bool = typer.Option(False, "--json", help="Machine-readable output"),
+) -> None:
+    """List every network request verification can make, so you can audit it before a scan.
+
+    Built from the real checker classes. Verification only happens for findings that need it and
+    never with --no-blast-radius.
+    """
+    from aysal_scan.blast_radius.plan import describe_verifiers
+
+    rows = describe_verifiers()
+    if json_out:
+        console.print_json(_json.dumps(rows))
+        return
+    table = Table(box=box.SIMPLE_HEAD, show_lines=False)
+    for col in ("Secret type", "Request", "Endpoint", "Default"):
+        table.add_column(col, overflow="fold")
+    for r in rows:
+        kind = "/".join(r["methods"]) + ("" if r["read_only"] else "  (WRITE-TYPE)")
+        table.add_row(escape(r["secret_type"]), escape(kind), escape("\n".join(r["endpoints"])),
+                      "on" if r["default_on"] else "[yellow]opt-in[/yellow]")
+    console.print(table)
+    console.print(f"{len(rows)} verifiers. A credential is only sent to the provider its format identifies.")
+
+
+@app.command()
+def rules(
+    json_out: bool = typer.Option(False, "--json", help="Machine-readable output"),
+) -> None:
+    """List every built-in detection rule with its default severity."""
+    from aysal_scan.scanner.patterns import PATTERNS
+
+    data = [
+        {"rule_id": p.rule_id, "secret_type": p.secret_type.value,
+         "severity": p.default_severity.value, "keywords": list(p.keywords),
+         "needs_context": bool(p.requires_context)}
+        for p in PATTERNS
+    ]
+    if json_out:
+        console.print_json(_json.dumps(data))
+        return
+    table = Table(box=box.SIMPLE_HEAD)
+    for col in ("Rule", "Secret type", "Severity", "Needs context"):
+        table.add_column(col, overflow="fold")
+    for d in data:
+        table.add_row(d["rule_id"], escape(d["secret_type"]), d["severity"], "yes" if d["needs_context"] else "")
+    console.print(table)
+    console.print(f"{len(data)} rules.")
 
 
 def main() -> None:

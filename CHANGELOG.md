@@ -10,6 +10,89 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
+## [1.1.0.dev6] - 2026-12-04 (development milestone; not published)
+
+Features; each has tests in `tests/test_features.py`.
+
+### Added
+- **Archive scanning:** `--archives` looks inside zip, jar, war, whl, nupkg, tar, tgz, tar.gz/bz2/xz files in a
+  tree; an archive given directly is always opened. Read in memory (nothing extracted), bounded by member size,
+  member count, total bytes and nesting depth (decompression-bomb safe). Corrupt or encrypted archives are reported,
+  never fatal. Measured: a 32 MB zip of 3,516 files scans in 9.1 s with 65 MB peak memory.
+- **Container image scanning:** a `docker save` tarball or OCI layout is detected and every layer file plus the image
+  config (`ENV`, build commands) is scanned; whiteout markers are skipped. Findings read `app.tar!layer2!/app/.env`.
+- `--since REF`: scan only the commits after REF, for fast pull-request checks. The reference is validated
+  (unknown, empty or option-like values are an error; an empty value never silently means "everything").
+- `aysal-scan verifiers [--json]`: every network request verification can make, with method and endpoint, built from
+  the real checker classes. A test fails if any verifier that is on by default is not read-only.
+- `aysal-scan rules [--json]`: every detection rule with severity and prefilter keywords.
+
+### Notes
+- Image support was tested with tarballs built to the Docker and OCI layout specifications, not with a real
+  `docker save` (no Docker in the development sandbox). Please try it on a real image and report problems.
+
+## [1.1.0.dev5] - 2026-12-04 (development milestone; not published)
+
+Found by probing the tool with hostile input and by scanning a real 3,485-file tree (installed Python
+packages); each item has a regression test in `tests/test_hardening.py`.
+
+### Fixed
+- **A 2 MB line could hang the scanner for minutes.** The database-URL rule was quadratic on repeated
+  `postgres://a:` text (200 KB took over 3 s). Its pieces are now length-bounded; every rule is linear on 2 MB lines.
+  This matters for scanning repositories you do not control.
+- **AWS's published example key (`AKIAIOSFODNN7EXAMPLE`, and any value containing `EXAMPLE`) was reported as
+  CRITICAL/HIGH.** It is now INFO, and `EXAMPLE` inside a generic value marks it a placeholder.
+- **Generic-secret false positives:** `token = b64encode(x).decode()`, `private_key: PKCS7PrivateKeyTypes` and
+  `private_key = SomeClass(` are no longer reported in source files (an unquoted identifier is a variable there),
+  a call expression is never a secret value, and the word `secret:` inside an ARN no longer starts a match.
+  Quoted literals, tokens inside URL strings, and `.env`/YAML values are still found.
+  On the real tree this removed every MEDIUM-and-above false alarm (3 MEDIUM, 6 HIGH/CRITICAL).
+- **A repository could hide its secrets with a malicious `AysalScanignore` and get a clean PASSED with no hint.**
+  Hidden paths are now counted in the report, and an ignore file that hides `.env`, `id_rsa`, or ordinary source
+  files produces an explicit warning that recommends `--no-ignore-file`.
+
+### Added
+- `--include-unreachable` (with `--full-history`): scans commits no branch reaches (deleted branch, force-push,
+  reflog) via `git fsck`; findings only seen there are tagged `unreachable-commit`.
+- AWS findings are tagged with the 12-digit account number decoded offline from the key id
+  (`aws-account:581039954779`); it identifies which account to rotate the key in without any network call.
+- **Keyword prefilter:** a rule runs on a file only if the file contains a literal every match of that rule must
+  contain (derived from the regex, or hand-checked for 11 rules). 2.4x faster on the real tree
+  (25.6 s to 10.6 s) with byte-identical findings; a test scans every provider sample both ways.
+
+## [1.1.0.dev4] - 2026-12-04 (development milestone; not published)
+
+Every item below was reproduced on dev3 before it was fixed and has a regression test in
+`tests/test_gap_fixes.py`.
+
+### Fixed
+- **Secrets in `build/`, `dist/`, `vendor/`, `coverage/` and `.next/` were never scanned.** They are now
+  scanned; findings inside are lowered one severity level and tagged `build-artifact`. Dependency and cache
+  folders (`node_modules`, virtualenvs, `__pycache__`, `.cache` ...) are still skipped. A parent folder of the
+  scan root that happens to be called `build` does not count. Applies to directory, single-file and history scans.
+- **Database URLs whose password contains `@` were missed entirely** (`postgres://u:p@ss@host/db`): the password
+  was cut at the first `@`, looked like a placeholder and was dropped. The password now ends at the last `@` of
+  the authority. `aysal-scan fix` redacts the whole password.
+- **UTF-16 / UTF-32 / UTF-8-BOM files were skipped as binary.** PowerShell's `>` writes UTF-16, so `.env` files made
+  on Windows were invisible. A BOM now selects the encoding; BOM-less UTF-16 is recognised by its NUL pattern and
+  printable text. Real binaries are still skipped.
+- **An AWS key id was paired with its secret only when the secret had a known name** (`AWS_SECRET_ACCESS_KEY`), so
+  `secret_key: ...` left a lone key id that could not be verified plus a separate entropy finding. The secret is
+  now also found by shape and proximity (within two lines, 40 random base64 characters with mixed case and digits,
+  not a hex digest). The duplicate entropy/generic finding for the same secret is removed.
+- **`--write-baseline` saved only the findings displayed at the current `--min-severity`**, so lower findings
+  failed later runs that used a lower `--fail-on`. It now records every finding.
+- **The Slack webhook check broke the "read-only, only 200 means active" rule.** It POSTs, and any HTTP 400 counted
+  as live. It is now off by default (`--verify-slack-webhooks` or `AYSAL_SCAN_VERIFY_SLACK_WEBHOOKS=1` turns it on),
+  and only the exact `no_text` answer means live; other 400s are reported as unverified.
+- **AWS admin detection trusted policy names.** A customer-managed or inline policy that allows every action on
+  every resource is now recognised as administrator access (user, group and inline policies; read-only IAM `Get*`
+  calls). Service-wide wildcards, `iam:PassRole` and conditional all-actions policies count as write access.
+  A policy that cannot be read marks the permission list as incomplete.
+
+### Changed
+- Version is `1.1.0.dev4`. README, SECURITY.md and CONTRIBUTING.md describe the new behaviour.
+
 ## [1.1.0.dev3] - 2026-11-24 (development milestone; not published)
 
 ### Added
