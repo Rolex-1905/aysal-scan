@@ -18,7 +18,7 @@ from aysal_scan.scanner.git_utils import scan_commits_ex
 from aysal_scan.scanner.offline import aws_account_id
 from aysal_scan.scanner.patterns import PATTERNS, derive_keywords, register_custom_patterns
 
-runner = CliRunner()
+runner = CliRunner(env={"NO_COLOR": "1", "TERM": "dumb"})   # plain text: CI terminals add color codes
 STRIPE = "sk_live_" + "a1B2c3D4" * 3
 GOOD_KEY = "AKIA" + "QXZKDMPLWTRBNYCF"        # valid base32 body: a well-formed (fake) key id
 
@@ -118,7 +118,7 @@ def test_a_call_expression_is_never_a_secret_value_even_outside_code_files():
 
 def test_aws_account_id_matches_the_documented_value():
     assert aws_account_id("AKIAIOSFODNN7EXAMPLE") == "581039954779"
-    assert aws_account_id("ASIAIOSFODNN7EXAMPLE") == "581039954779"
+    assert aws_account_id("ASIA" + "IOSFODNN7EXAMPLE") == "581039954779"    # built at run time: GitHub flags the literal
 
 
 @pytest.mark.parametrize("bad", ["AKIAI44QH8DHBEXAMPLE", "AKIA", "AKIAIOSFODNN7EXAMPL", "XXXXIOSFODNN7EXAMPLE", "", "AKIA" + "1" * 16])

@@ -331,12 +331,12 @@ _IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 def _is_code_reference_assignment(
     file_path: str, line_before_key: str, before_value: str, value: str
 ) -> bool:
-    """``token = b64encode(x)`` or ``private_key: PKCS7PrivateKeyTypes`` in a source file.
+    """An assignment whose right-hand side is a bare identifier, call or type name in a source file.
 
-    In code, a literal secret is a quoted string; an unquoted identifier is a variable, a function
+    In code a literal secret is a quoted string; an unquoted identifier is a variable, a function
     name or a type annotation. Only applied to source-code file types (in ``.env`` or YAML an
     unquoted word IS the value) and only when the assignment is not inside a string: a token in a
-    URL query inside a string literal (``"https://x.io/api?token=abc123..."``) is still reported.
+    URL query inside a string literal is still reported.
     """
     if Path(file_path).suffix.lower() not in _CODE_EXTENSIONS:
         return False

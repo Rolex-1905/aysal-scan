@@ -6,6 +6,7 @@ protection never sees a realistic literal in the source.
 from __future__ import annotations
 
 import random
+import re
 import string
 import subprocess
 from unittest.mock import MagicMock, patch
@@ -26,7 +27,7 @@ from aysal_scan.scanner.file_scanner import (
 from aysal_scan.scanner.git_utils import scan_commits_ex
 from aysal_scan.scanner.patterns import db_url_parts, register_custom_patterns
 
-runner = CliRunner()
+runner = CliRunner(env={"NO_COLOR": "1", "TERM": "dumb"})   # plain text: CI terminals add color codes
 STRIPE = "sk_live_" + "a1B2c3D4" * 3
 
 
@@ -306,7 +307,7 @@ def test_slack_webhook_http_400_without_no_text_is_not_active():
 
 
 def test_slack_webhook_flag_and_environment_variable_exist():
-    out = runner.invoke(app, ["scan", "--help"]).output
+    out = re.sub(r"\x1b\[[0-9;]*m", "", runner.invoke(app, ["scan", "--help"]).output)   # drop color codes
     assert "--verify-slack-webhooks" in out
 
 

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import gzip
+import re
 import hashlib
 import io
 import json
@@ -21,7 +22,7 @@ from aysal_scan.scanner.file_scanner import configure_ignore, scan_archive_ex, s
 from aysal_scan.scanner.git_utils import scan_commits_ex
 from aysal_scan.scanner.patterns import PATTERNS, register_custom_patterns
 
-runner = CliRunner()
+runner = CliRunner(env={"NO_COLOR": "1", "TERM": "dumb"})   # plain text: CI terminals add color codes
 STRIPE = "sk_live_" + "a1B2c3D4" * 3
 ENV = f"STRIPE={STRIPE}\n".encode()
 
@@ -33,6 +34,10 @@ def _reset():
     yield
     configure_ignore(None, False)
     register_custom_patterns([])
+
+
+def _plain(text: str) -> str:
+    return re.sub(r"\x1b\[[0-9;]*m", "", text)
 
 
 def types(findings):
@@ -297,9 +302,9 @@ def test_every_verifier_names_where_it_connects():
 
 def test_verifiers_and_rules_commands():
     v = runner.invoke(app, ["verifiers", "--json"])
-    assert v.exit_code == 0 and len(json.loads(v.output)) == len(describe_verifiers())
-    assert "opt-in" in runner.invoke(app, ["verifiers"]).output
+    assert v.exit_code == 0 and len(json.loads(_plain(v.output))) == len(describe_verifiers())
+    assert "opt-in" in _plain(runner.invoke(app, ["verifiers"]).output)
     r = runner.invoke(app, ["rules", "--json"])
-    data = json.loads(r.output)
+    data = json.loads(_plain(r.output))
     assert len(data) == len(PATTERNS) and {"rule_id", "severity", "keywords"} <= set(data[0])
     assert runner.invoke(app, ["rules"]).exit_code == 0
