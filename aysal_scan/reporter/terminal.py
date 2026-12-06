@@ -69,7 +69,8 @@ def print_finding(f: Finding, verbose: bool = False) -> None:
     lines.append(f"  [bold]Secret  :[/bold]  {escape(f.masked_value)}")
     if f.risk_score is not None:
         tag_text = f"  [dim]{escape(', '.join(f.tags))}[/dim]" if f.tags else ""
-        lines.append(f"  [bold]Risk    :[/bold]  {f.risk_score}/100{tag_text}")
+        conf = f"  [dim]confidence: {escape(f.confidence)}[/dim]" if f.confidence else ""
+        lines.append(f"  [bold]Risk    :[/bold]  {f.risk_score}/100{conf}{tag_text}")
         if verbose:
             for factor in f.risk_factors:
                 lines.append(f"            [dim]· {escape(factor)}[/dim]")

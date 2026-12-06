@@ -30,6 +30,34 @@ jobs:
       - name: Run tests with coverage gate
         run: pytest
 
+  lint:
+    name: Lint and type check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -e ".[dev,ui]" ruff==0.17.6 mypy==2.4.1
+      - name: Lint (real errors only: unused or undefined names, likely bugs)
+        run: ruff check aysal_scan
+      - name: Type check
+        run: mypy aysal_scan
+
+  action-entrypoint:
+    name: GitHub Action entrypoint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -e .
+      - name: Run the real entrypoint.sh through every input scenario
+        run: bash scripts/test_action_entrypoint.sh
+
   self-scan:
     name: Self-scan for leaked secrets
     runs-on: ubuntu-latest

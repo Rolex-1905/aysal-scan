@@ -52,6 +52,7 @@ aysal-scan scan --commits 20               # last 20 commits of this branch
 aysal-scan scan --full-history             # every commit on every branch and tag
 aysal-scan scan --full-history --include-unreachable   # also commits no branch reaches (deleted branch, force-push)
 aysal-scan scan --since origin/main        # only the commits a pull request adds (fast CI scans)
+aysal-scan scan . --min-confidence high    # leave out guesses; keep only credentials we are sure are real
 aysal-scan scan ./release --archives       # also look inside zip/jar/whl/tar files
 aysal-scan scan app.tar                    # a container image: docker save myimage -o app.tar
 aysal-scan verifiers                       # audit every network request verification can make
@@ -279,6 +280,14 @@ jobs:
           sarif_file: aysal.sarif
 ```
 
+## GitHub Action inputs
+
+When used as `uses: Rolex-1905/aysal-scan@<tag>` (once the image is published): `path`, `min-severity`,
+`fail-on`, `fail-on-findings`, `history` (`none`, `full`, or a number of commits), `since` (a ref such as
+`origin/main`; cannot be combined with `history`), `archives` (`true` to look inside archives),
+`no-blast-radius` and `config`. Outputs: `findings-count`, `report-path`, `sarif-path`. The real `entrypoint.sh`
+is run through every input scenario by `scripts/test_action_entrypoint.sh` in CI.
+
 ## Pre-commit
 
 ```bash
@@ -330,6 +339,13 @@ regression guard, **not** evidence of superiority.
   `app.tar!layer2!/app/.env`. Limits stop decompression bombs: 5 MB per member, 20,000 members and 256 MB per archive
   (500,000 members and 4 GB for an image), nesting depth 2 (3 for an image); skipped or unreadable members are reported.
   Encrypted members cannot be read and are counted. Not exercised against a real `docker save` by the maintainers.
+- **Confidence** (`high` / `medium` / `low`) says how sure we are a finding is a real credential, separately from
+  severity (how bad it would be). A provider confirming the credential, or a rule built on the provider's own key
+  format, is `high`; a keyword-and-value rule (generic secret, JWT, custom rule) is `medium`; a bare high-entropy
+  string is `low`. Example/template files and build or vendor folders lower it one level, and a documentation
+  sample key is `low`. `--min-confidence medium|high` leaves out weaker findings (they do not affect the exit
+  code, and the report says how many were left out). Shown in the terminal, JSON (`schema_version` 1.2), SARIF,
+  HTML and Markdown reports.
 - `--since REF` scans only the commits after REF (`REF..HEAD`): in a pull request, `--since origin/main` checks just
   what the PR adds, in seconds. In CI use `fetch-depth: 0` so REF exists.
 - `aysal-scan verifiers` lists every provider request verification can make (method and endpoint), built from the

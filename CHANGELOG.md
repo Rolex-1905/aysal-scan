@@ -10,6 +10,32 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
+## [1.1.0.dev7] - 2026-12-06 (development milestone; not published)
+
+Quality, robustness and release engineering; tests in `tests/test_robustness.py`.
+
+### Fixed (found by randomized testing)
+- **A malformed `AysalScanignore` crashed the whole scan with a traceback** (for example a line containing a lone
+  backslash), so a hostile repository could stop a scan. Invalid patterns are now skipped, counted and reported;
+  the valid ones still apply.
+- **A damaged archive could raise an uncaught decompression error** (`zlib.error`, `lzma.LZMAError`). All archive,
+  tar and image-layer reads now report "could not be read" instead.
+- A cosmetic self-scan hit: a docstring quoted the exact code the false-positive rule ignores.
+
+### Added
+- **Confidence** (`high`/`medium`/`low`) on every finding, separate from severity, in all report formats
+  (JSON `schema_version` is now `1.2`; the field is optional and additive), and `--min-confidence` to leave out
+  weaker findings.
+- GitHub Action inputs `since` and `archives`.
+- CI: a **lint and type-check job** (ruff for real errors, mypy; all clean) and a job that runs the real Action
+  `entrypoint.sh` through 16 input scenarios (`scripts/test_action_entrypoint.sh`).
+- Randomized, seeded robustness tests: hostile text, damaged archives, random ignore files and hostile file names must
+  never crash a scan, and no finding may ever contain a raw secret. A one-off 150 s campaign (about 249,000 scans of
+  random hostile text, about 124,000 damaged archives) found no crash and no leak.
+
+### Changed
+- Type annotations tightened so mypy is clean; `_fail` is `NoReturn`.
+
 ## [1.1.0.dev6] - 2026-12-04 (development milestone; not published)
 
 Features; each has tests in `tests/test_features.py`.

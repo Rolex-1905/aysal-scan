@@ -20,7 +20,7 @@ import subprocess
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Any
 
 import git
 
@@ -168,7 +168,7 @@ def _iter_commits(repo: git.Repo, n_commits: Optional[int], all_refs: bool, sinc
             newest_first = list(repo.iter_commits(max_count=n_commits + 1, topo_order=True))
             more = len(newest_first) > n_commits
             return list(reversed(newest_first[:n_commits])), more
-        kwargs = {"all": True} if all_refs else {}
+        kwargs: dict[str, Any] = {"all": True} if all_refs else {}
         return list(repo.iter_commits(topo_order=True, reverse=True, **kwargs)), False
     except ValueError:
         return [], False  # repository has no commits yet
@@ -177,7 +177,7 @@ def _iter_commits(repo: git.Repo, n_commits: Optional[int], all_refs: bool, sinc
 def _annotate_in_head(repo: git.Repo, findings: list[Finding], raw_values: dict[str, str]) -> None:
     """Mark whether each secret is still present at HEAD (history-only leaks are lower risk)."""
     try:
-        repo.head.commit  # raises ValueError on an empty repo
+        _ = repo.head.commit  # raises ValueError on an empty repo
     except ValueError:
         return
     cache: dict[str, Optional[str]] = {}

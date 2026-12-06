@@ -112,6 +112,7 @@ def build_sarif(
                 "severity": f.severity.value,
                 "tags": f.tags,
                 **({"riskScore": f.risk_score} if f.risk_score is not None else {}),
+                **({"confidence": f.confidence} if f.confidence else {}),
                 **({"credentialActive": f.blast_radius.is_active}
                    if f.blast_radius and f.blast_radius.check_performed else {}),
             },

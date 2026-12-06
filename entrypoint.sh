@@ -28,6 +28,8 @@ FAIL_ON_FINDINGS=$(input fail-on-findings true)
 FAIL_ON=$(input fail-on HIGH)
 HISTORY=$(input history none)          # none | full | <number of commits>
 CONFIG=$(input config "")
+SINCE=$(input since "")
+ARCHIVES=$(input archives false)
 
 REPORT_HTML="${WORKSPACE}/aysal-scan-report.html"
 REPORT_JSON="${WORKSPACE}/aysal-scan-report.json"
@@ -48,6 +50,13 @@ case "${HISTORY}" in
   *)         args+=(--commits "${HISTORY}") ;;
 esac
 
+if [ -n "${SINCE}" ]; then
+  if [ "${HISTORY}" != "none" ] && [ -n "${HISTORY}" ]; then
+    echo "Inputs 'since' and 'history' cannot be combined; use one." >&2; exit 2
+  fi
+  args+=(--since "${SINCE}")
+fi
+[ "${ARCHIVES}" = "true" ] && args+=(--archives)
 [ -n "${CONFIG}" ] && args+=(--config "${CONFIG}")
 [ "${NO_BLAST}" = "true" ] && args+=(--no-blast-radius)
 

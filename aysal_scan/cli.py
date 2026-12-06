@@ -26,7 +26,7 @@ import tempfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Optional, NoReturn
 
 import typer
 from rich import box
@@ -50,7 +50,6 @@ from aysal_scan.reporter.terminal import print_report
 from aysal_scan.scanner.deduplicator import deduplicate
 from aysal_scan.scanner.file_scanner import (
     DEFAULT_MAX_FILE_SIZE,
-    ScanStats,
     configure_ignore,
     ignore_warnings,
     scan_archive_ex,
@@ -64,7 +63,7 @@ from aysal_scan.fixer import (
 from aysal_scan.scanner.git_utils import GitScanError, scan_commits_ex, scan_staged
 from aysal_scan.safe_output import install as _make_streams_safe
 from aysal_scan.scanner.patterns import register_custom_patterns
-from aysal_scan.scoring import apply_scores
+from aysal_scan.scoring import apply_scores, confidence_rank
 
 EXIT_FINDINGS = 1
 EXIT_ERROR = 2
@@ -85,7 +84,7 @@ status = Console(stderr=True)
 # Helpers
 # ---------------------------------------------------------------------------
 
-def _fail(message: str) -> "typer.Exit":
+def _fail(message: str) -> NoReturn:
     status.print(f"[bold red]Error:[/bold red] {escape(message)}")
     raise typer.Exit(EXIT_ERROR)
 
@@ -194,6 +193,7 @@ class ScanOptions:
     max_file_size: int = DEFAULT_MAX_FILE_SIZE
     max_history_seconds: Optional[float] = None
     include_unreachable: bool = False
+    min_confidence: str = "low"
     since: Optional[str] = None
     archives: bool = False
     jobs: int = 0                       # 0 = automatic
@@ -277,7 +277,7 @@ def _run_scan(target: Path, opts: ScanOptions) -> None:
         baseline_entries = {}
         baselined = 0
         if opts.baseline or opts.write_baseline:
-            baseline_path = Path(opts.baseline or opts.write_baseline)
+            baseline_path = Path(opts.baseline or opts.write_baseline or "")
             try:
                 if baseline_path.exists() or opts.baseline:
                     baseline_entries = load_baseline(baseline_path)
@@ -304,6 +304,16 @@ def _run_scan(target: Path, opts: ScanOptions) -> None:
             )
 
         findings = apply_compliance(apply_scores(findings))
+
+    cutoff_conf = confidence_rank(opts.min_confidence)
+    if cutoff_conf > 0:
+        kept = [f for f in findings if confidence_rank(f.confidence) >= cutoff_conf]
+        if len(kept) != len(findings):
+            warnings.append(
+                f"{len(findings) - len(kept)} finding(s) below --min-confidence {opts.min_confidence} "
+                "were left out of the results and do not affect the exit code"
+            )
+        findings = kept
 
     findings.sort(key=lambda f: (f.severity.rank, -(f.risk_score or 0), f.file_path, f.line_number or 0))
 
@@ -414,6 +424,10 @@ def scan(
     staged: bool = typer.Option(False, "--staged", help="Scan only the lines being added in staged changes"),
     commits: Optional[int] = typer.Option(None, "--commits", help="Scan the last N commits of the current branch"),
     full_history: bool = typer.Option(False, "--full-history", help="Scan every commit on every branch/tag"),
+    min_confidence: str = typer.Option(
+        "low", "--min-confidence", metavar="LEVEL",
+        help="Leave out findings we are less sure are real credentials: low (show all, default) | medium | high",
+    ),
     since: Optional[str] = typer.Option(
         None, "--since", metavar="REF",
         help="Scan only commits after REF up to HEAD (e.g. --since origin/main for a pull request); fast CI scans",
@@ -481,6 +495,8 @@ def scan(
     _parse_fail_on(fail_on)
     if sum([staged, full_history, commits is not None, since is not None]) > 1:
         _fail("Choose only one of --staged, --commits, --since and --full-history")
+    if min_confidence.lower() not in ("low", "medium", "high"):
+        _fail("--min-confidence must be low, medium or high")
     if include_unreachable and not full_history:
         _fail("--include-unreachable needs --full-history")
     if commits is not None and commits < 1:
@@ -513,6 +529,7 @@ def scan(
         sarif_baseline=sarif_baseline, verbose=verbose,
         max_file_size=int(max_file_size * 1024 * 1024), max_history_seconds=max_time, jobs=jobs,
         include_unreachable=include_unreachable, since=since, archives=archives,
+        min_confidence=min_confidence.lower(),
         baseline=baseline, write_baseline=write_baseline, prune_baseline=prune_baseline,
     )
 
@@ -718,7 +735,7 @@ def ui() -> None:
         import questionary
     except ImportError:
         status.print("[red]Run: pip install aysal-scan\\[ui][/red]")
-        raise typer.Exit(EXIT_ERROR)
+        raise typer.Exit(EXIT_ERROR) from None
 
     console.print()
     console.rule("[bold cyan] Aysal-Scan Interactive Mode[/bold cyan]")
@@ -926,7 +943,7 @@ def rules(
     for col in ("Rule", "Secret type", "Severity", "Needs context"):
         table.add_column(col, overflow="fold")
     for d in data:
-        table.add_row(d["rule_id"], escape(d["secret_type"]), d["severity"], "yes" if d["needs_context"] else "")
+        table.add_row(str(d["rule_id"]), escape(str(d["secret_type"])), str(d["severity"]), "yes" if d["needs_context"] else "")
     console.print(table)
     console.print(f"{len(data)} rules.")
 

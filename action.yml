@@ -23,6 +23,14 @@ inputs:
     description: 'Also scan git history: none, full, or a number of commits (needs fetch-depth: 0 for full)'
     required: false
     default: 'none'
+  since:
+    description: 'Scan only the commits after this ref, e.g. origin/main for a pull request (needs fetch-depth: 0); cannot be combined with history'
+    required: false
+    default: ''
+  archives:
+    description: 'Also look inside zip/jar/whl/tar archives found in the tree'
+    required: false
+    default: 'false'
   no-blast-radius:
     description: 'Do not verify credentials with their providers (offline mode)'
     required: false

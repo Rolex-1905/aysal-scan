@@ -145,6 +145,7 @@ class Finding(BaseModel):
     rule_id: Optional[str] = None
     tags: list[str] = Field(default_factory=list)
     risk_score: Optional[int] = None
+    confidence: Optional[str] = None      # high | medium | low: how sure we are this is a real credential
     risk_factors: list[str] = Field(default_factory=list)
     in_head: Optional[bool] = None
     cwe: list[str] = Field(default_factory=list)
@@ -165,7 +166,7 @@ class ScanReport(BaseModel):
     total_info: int
     passed: bool
     # Added in 1.1
-    schema_version: str = "1.1"
+    schema_version: str = "1.2"
     scan_root: Optional[str] = None
     files_skipped: int = 0
     baselined: int = 0

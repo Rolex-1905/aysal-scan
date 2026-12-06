@@ -24,7 +24,7 @@ import threading
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Any
 
 import pathspec
 
@@ -98,7 +98,7 @@ _MINIFIED_MARKERS = (".min.", ".chunk.", ".bundle.")
 # ---------------------------------------------------------------------------
 
 _tls = threading.local()
-_ignore_options = {"explicit": None, "disabled": False}
+_ignore_options: dict[str, Any] = {"explicit": None, "disabled": False}
 
 
 def configure_ignore(explicit: Optional[Path] = None, disabled: bool = False) -> None:
@@ -112,11 +112,27 @@ def configure_ignore(explicit: Optional[Path] = None, disabled: bool = False) ->
     _ignore_options["disabled"] = disabled
 
 
-def _build_spec(lines: list[str]):
+def _compile_spec(lines: list[str]):
     spec_cls = getattr(pathspec, "GitIgnoreSpec", None)
     if spec_cls is not None:
         return spec_cls.from_lines(lines)
     return pathspec.PathSpec.from_lines("gitwildmatch", lines)
+
+
+def _build_spec(lines: list[str]):
+    """Compile ignore patterns. An invalid pattern is skipped (and counted), never fatal: a hostile
+    repository must not be able to crash the scan with a malformed ignore file."""
+    try:
+        return _compile_spec(lines)
+    except Exception:  # noqa: BLE001 - pathspec raises several error types for bad patterns
+        good = []
+        for line in lines:
+            try:
+                _compile_spec([line])
+                good.append(line)
+            except Exception:  # noqa: BLE001
+                _tls.bad_patterns = getattr(_tls, "bad_patterns", 0) + 1
+        return _compile_spec(good)
 
 
 def _find_ignore_file(root: Path) -> Optional[Path]:
@@ -137,6 +153,7 @@ def load_ignore_patterns_for_root(root: Path) -> None:
     _tls.ignore_path = None
     _tls.ignored = 0
     _tls.hides = ()
+    _tls.bad_patterns = 0
     if _ignore_options["disabled"]:
         return
     root = Path(root).resolve()
@@ -189,6 +206,9 @@ def ignore_warnings() -> list[str]:
     n = getattr(_tls, "ignored", 0)
     if n:
         out.append(f"{n} path(s) were skipped because of the ignore file {path}")
+    bad = getattr(_tls, "bad_patterns", 0)
+    if bad:
+        out.append(f"{bad} invalid pattern(s) in the ignore file {path} were skipped")
     hides = getattr(_tls, "hides", ())
     if hides:
         out.append(

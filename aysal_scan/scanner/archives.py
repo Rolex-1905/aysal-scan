@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import io
 import json
+import lzma
 import tarfile
 import zipfile
+import zlib
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Iterator, Optional
@@ -66,7 +68,7 @@ def _read_capped(fh, limit: int) -> Optional[bytes]:
 def _iter_zip(fileobj, display: str, state: ArchiveState, depth: int) -> Iterator[tuple[str, bytes]]:
     try:
         zf = zipfile.ZipFile(fileobj)
-    except (zipfile.BadZipFile, OSError, NotImplementedError):
+    except (zipfile.BadZipFile, OSError, NotImplementedError, EOFError, zlib.error, lzma.LZMAError, ValueError):
         state.unreadable += 1
         return
     with zf:
@@ -87,7 +89,8 @@ def _iter_zip(fileobj, display: str, state: ArchiveState, depth: int) -> Iterato
                     data = _read_capped(fh, state.limits.max_member_bytes
                                         if not is_archive_name(info.filename)
                                         else state.limits.max_total_bytes // 4)
-            except (RuntimeError, zipfile.BadZipFile, OSError, NotImplementedError, EOFError):
+            except (RuntimeError, zipfile.BadZipFile, OSError, NotImplementedError, EOFError,
+                    zlib.error, lzma.LZMAError, ValueError):
                 state.unreadable += 1
                 continue
             if data is None:
@@ -100,7 +103,7 @@ def _iter_zip(fileobj, display: str, state: ArchiveState, depth: int) -> Iterato
 def _iter_tar(fileobj, display: str, state: ArchiveState, depth: int) -> Iterator[tuple[str, bytes]]:
     try:
         tf = tarfile.open(fileobj=fileobj, mode="r:*")
-    except (tarfile.TarError, OSError, EOFError):
+    except (tarfile.TarError, OSError, EOFError, zlib.error, lzma.LZMAError, ValueError):
         state.unreadable += 1
         return
     with tf:
@@ -121,7 +124,7 @@ def _iter_tar(fileobj, display: str, state: ArchiveState, depth: int) -> Iterato
                 try:
                     data = _read_capped(fh, state.limits.max_member_bytes if not nested
                                         else state.limits.max_total_bytes // 4)
-                except (OSError, EOFError, tarfile.TarError):
+                except (OSError, EOFError, tarfile.TarError, zlib.error, lzma.LZMAError, ValueError):
                     state.unreadable += 1
                     continue
                 if data is None:
@@ -129,7 +132,7 @@ def _iter_tar(fileobj, display: str, state: ArchiveState, depth: int) -> Iterato
                     continue
                 state.total_bytes += len(data)
                 yield from _member(f"{display}!/{member.name}", member.name, data, state, depth)
-        except (tarfile.TarError, OSError, EOFError):
+        except (tarfile.TarError, OSError, EOFError, zlib.error, lzma.LZMAError, ValueError):
             state.unreadable += 1
 
 
@@ -190,7 +193,7 @@ def is_image_tar(path: Path) -> bool:
                 if i > 5000 or {"manifest.json", "index.json"} & names:
                     break
             return bool({"manifest.json", "index.json"} & names)
-    except (tarfile.TarError, OSError, EOFError):
+    except (tarfile.TarError, OSError, EOFError, zlib.error, lzma.LZMAError, ValueError):
         return False
 
 
@@ -207,7 +210,7 @@ def _image_layout(tf: tarfile.TarFile) -> list[tuple[str, list[str]]]:
     index = _tar_json(tf, "index.json")
     out = []
     pending = [m.get("digest", "") for m in (index or {}).get("manifests", []) if isinstance(m, dict)]
-    seen = set()
+    seen: set[str] = set()
     while pending and len(seen) < 64:
         digest = pending.pop(0)
         if not digest or digest in seen:
@@ -233,7 +236,7 @@ def iter_image(path: Path, limits: Optional[ArchiveLimits] = None):
 def _iter_image(path: Path, state: ArchiveState):
     try:
         outer = tarfile.open(path, mode="r:*")
-    except (tarfile.TarError, OSError, EOFError):
+    except (tarfile.TarError, OSError, EOFError, zlib.error, lzma.LZMAError, ValueError):
         state.unreadable += 1
         return
     with outer:
