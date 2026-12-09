@@ -9,6 +9,7 @@ from __future__ import annotations
 import io
 import json
 import lzma
+import sys
 import tarfile
 import zipfile
 import zlib
@@ -46,6 +47,8 @@ class ArchiveState:
     skipped_large: int = 0
     skipped_encrypted: int = 0
     unreadable: int = 0
+    reasons: list[str] = field(default_factory=list)
+    permission_denied: bool = False
     stopped: Optional[str] = None
     notes: list[str] = field(default_factory=list)
 
@@ -59,6 +62,18 @@ class ArchiveState:
         return not self.stopped
 
 
+def _note_unreadable(state: ArchiveState, exc: Optional[BaseException] = None) -> None:
+    """Count something that could not be read AND remember why (the exception being handled)."""
+    state.unreadable += 1
+    if exc is None:
+        exc = sys.exc_info()[1]
+    if isinstance(exc, PermissionError):
+        state.permission_denied = True
+    reason = (getattr(exc, "strerror", None) or type(exc).__name__) if exc is not None else "unknown error"
+    if reason not in state.reasons:
+        state.reasons.append(reason)
+
+
 def _read_capped(fh, limit: int) -> Optional[bytes]:
     """Read at most ``limit`` bytes; None if the stream is longer (never trusts a declared size)."""
     data = fh.read(limit + 1)
@@ -69,7 +84,7 @@ def _iter_zip(fileobj, display: str, state: ArchiveState, depth: int) -> Iterato
     try:
         zf = zipfile.ZipFile(fileobj)
     except (zipfile.BadZipFile, OSError, NotImplementedError, EOFError, zlib.error, lzma.LZMAError, ValueError):
-        state.unreadable += 1
+        _note_unreadable(state)
         return
     with zf:
         for info in zf.infolist():
@@ -91,7 +106,7 @@ def _iter_zip(fileobj, display: str, state: ArchiveState, depth: int) -> Iterato
                                         else state.limits.max_total_bytes // 4)
             except (RuntimeError, zipfile.BadZipFile, OSError, NotImplementedError, EOFError,
                     zlib.error, lzma.LZMAError, ValueError):
-                state.unreadable += 1
+                _note_unreadable(state)
                 continue
             if data is None:
                 state.skipped_large += 1
@@ -104,7 +119,7 @@ def _iter_tar(fileobj, display: str, state: ArchiveState, depth: int) -> Iterato
     try:
         tf = tarfile.open(fileobj=fileobj, mode="r:*")
     except (tarfile.TarError, OSError, EOFError, zlib.error, lzma.LZMAError, ValueError):
-        state.unreadable += 1
+        _note_unreadable(state)
         return
     with tf:
         try:
@@ -125,7 +140,7 @@ def _iter_tar(fileobj, display: str, state: ArchiveState, depth: int) -> Iterato
                     data = _read_capped(fh, state.limits.max_member_bytes if not nested
                                         else state.limits.max_total_bytes // 4)
                 except (OSError, EOFError, tarfile.TarError, zlib.error, lzma.LZMAError, ValueError):
-                    state.unreadable += 1
+                    _note_unreadable(state)
                     continue
                 if data is None:
                     state.skipped_large += 1
@@ -133,7 +148,7 @@ def _iter_tar(fileobj, display: str, state: ArchiveState, depth: int) -> Iterato
                 state.total_bytes += len(data)
                 yield from _member(f"{display}!/{member.name}", member.name, data, state, depth)
         except (tarfile.TarError, OSError, EOFError, zlib.error, lzma.LZMAError, ValueError):
-            state.unreadable += 1
+            _note_unreadable(state)
 
 
 def _member(display: str, name: str, data: bytes, state: ArchiveState, depth: int):
@@ -166,7 +181,7 @@ def _iter_archive(path: Path, state: ArchiveState):
         with open(path, "rb") as fh:
             yield from _iter_any(fh, path.name, str(path), state, 0)
     except OSError:
-        state.unreadable += 1
+        _note_unreadable(state)
 
 
 # --------------------------------------------------------------------------------------
@@ -237,7 +252,7 @@ def _iter_image(path: Path, state: ArchiveState):
     try:
         outer = tarfile.open(path, mode="r:*")
     except (tarfile.TarError, OSError, EOFError, zlib.error, lzma.LZMAError, ValueError):
-        state.unreadable += 1
+        _note_unreadable(state)
         return
     with outer:
         for config, layers in _image_layout(outer):
@@ -255,7 +270,7 @@ def _iter_image(path: Path, state: ArchiveState):
                 try:
                     fh = outer.extractfile(layer)
                 except (KeyError, tarfile.TarError):
-                    state.unreadable += 1
+                    _note_unreadable(state)
                     continue
                 if fh is None:
                     continue

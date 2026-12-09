@@ -308,3 +308,83 @@ def test_verifiers_and_rules_commands():
     data = json.loads(_plain(r.output))
     assert len(data) == len(PATTERNS) and {"rule_id", "severity", "keywords"} <= set(data[0])
     assert runner.invoke(app, ["rules"]).exit_code == 0
+
+
+# ---------------------------------------------------------------------------
+# Real-world image layout and unreadable files (found by a real `docker save` run)
+# ---------------------------------------------------------------------------
+
+def modern_docker_save(path: Path, files: dict, env=None, gzip_layer=True) -> Path:
+    """Layout written by current Docker: manifest.json AND index.json, blobs/sha256/*, dir entries."""
+    layer = make_tar_bytes(files)
+    layer = gzip.compress(layer) if gzip_layer else layer
+    config = json.dumps({"config": {"Env": env or []}, "rootfs": {"type": "layers"}}).encode()
+    h = lambda b: hashlib.sha256(b).hexdigest()          # noqa: E731
+    manifest_doc = json.dumps({"schemaVersion": 2, "config": {"digest": "sha256:" + h(config)},
+                               "layers": [{"digest": "sha256:" + h(layer)}]}).encode()
+    docker_manifest = json.dumps([{"Config": f"blobs/sha256/{h(config)}", "RepoTags": ["img:latest"],
+                                   "Layers": [f"blobs/sha256/{h(layer)}"]}]).encode()
+    index = json.dumps({"schemaVersion": 2, "manifests": [{"digest": "sha256:" + h(manifest_doc)}]}).encode()
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tf:
+        for d in ("blobs", "blobs/sha256"):
+            info = tarfile.TarInfo(d)
+            info.type = tarfile.DIRTYPE
+            tf.addfile(info)
+        for name, data in (("blobs/sha256/" + h(config), config), ("blobs/sha256/" + h(layer), layer),
+                           ("blobs/sha256/" + h(manifest_doc), manifest_doc), ("index.json", index),
+                           ("manifest.json", docker_manifest), ("oci-layout", b'{"imageLayoutVersion":"1.0.0"}'),
+                           ("repositories", b'{"img":{"latest":"x"}}')):
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tf.addfile(info, io.BytesIO(data))
+    path.write_bytes(buf.getvalue())
+    return path
+
+
+@pytest.mark.parametrize("gzip_layer", [True, False])
+def test_modern_docker_save_layout_is_scanned(tmp_path, gzip_layer):
+    img = modern_docker_save(tmp_path / "leaktest.tar", {"app/.env": ENV, "etc/os-release": b"NAME=x\n"},
+                             env=["API_TOKEN=aB3dE5gH7jK9mN1pQ3rS5tU7vW9"], gzip_layer=gzip_layer)
+    assert is_image_tar(img)
+    f, _, scanned, notes = scan_archive_ex(img)
+    assert notes == [] and scanned >= 3
+    paths = {x.file_path for x in f}
+    assert any(p.endswith("!layer1!/app/.env") for p in paths)
+    assert any(p.endswith("!config") for p in paths)                 # ENV baked into the image config
+
+
+def test_cli_scans_a_modern_docker_save(tmp_path):
+    img = modern_docker_save(tmp_path / "leaktest.tar", {"app/.env": ENV})
+    out = runner.invoke(app, ["scan", str(img), "--no-blast-radius", "--min-severity", "INFO"])
+    assert out.exit_code == 1 and ".env" in out.output
+
+
+def test_an_explicit_archive_that_cannot_be_read_is_an_error_not_a_clean_pass(tmp_path):
+    bad = tmp_path / "broken.tar.gz"
+    bad.write_bytes(b"\x1f\x8b this is not a valid gzip stream")
+    out = runner.invoke(app, ["scan", str(bad), "--no-blast-radius"])
+    assert out.exit_code == 2 and "Nothing could be read" in out.output
+
+
+def test_an_empty_but_valid_zip_is_a_clean_pass(tmp_path):
+    z = tmp_path / "empty.zip"
+    zipfile.ZipFile(z, "w").close()
+    assert runner.invoke(app, ["scan", str(z), "--no-blast-radius"]).exit_code == 0
+
+
+@pytest.mark.skipif(not hasattr(__import__("os"), "geteuid") or __import__("os").geteuid() == 0,
+                    reason="needs a non-root POSIX user (root can read any file)")
+def test_permission_denied_is_explained_with_the_fix(tmp_path):
+    import os
+    z = make_zip(tmp_path / "locked.zip", {"a/.env": ENV})
+    os.chmod(z, 0)
+    try:
+        _, _, scanned, notes = scan_archive_ex(z)
+        assert scanned == 0
+        text = " ".join(notes)
+        assert "Permission denied" in text and "sudo chown" in text
+        out = runner.invoke(app, ["scan", str(z), "--no-blast-radius"])
+        assert out.exit_code == 2 and "sudo chown" in out.output
+    finally:
+        os.chmod(z, 0o600)

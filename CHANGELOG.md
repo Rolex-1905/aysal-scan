@@ -10,6 +10,25 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
+## [1.1.0.dev8] - 2026-12-09 (development milestone; not published)
+
+Found by the first run against a real `docker save` image on Kali.
+
+### Fixed
+- **An image or archive that could not be opened produced "No secrets found / PASSED"** with only a bare
+  "1 member(s) could not be read". A file written by `sudo docker save -o` belongs to root, so a normal user
+  could not read it and the planted secret was missed without any real explanation. Now:
+  - every "could not be read" note says why (for example `Permission denied`), and a permission problem prints the fix
+    (`sudo chown $USER <file>`);
+  - **an archive or image you name directly that yields nothing readable stops the scan with exit code 2** instead of a
+    clean pass, as SECURITY.md promises (an empty but valid archive is still a clean pass).
+- Reproduced with a root-owned `0600` file read as an unprivileged user; regression tests cover it.
+
+### Added
+- Tests for the layout current Docker writes (`blobs/sha256/*`, compressed or plain layers, `index.json` next to
+  `manifest.json`, directory entries).
+- CI now also runs Python 3.13 and 3.14 on Linux (Kali ships 3.14); the full suite passes on 3.14.
+
 ## [1.1.0.dev7] - 2026-12-06 (development milestone; not published)
 
 Quality, robustness and release engineering; tests in `tests/test_robustness.py`.

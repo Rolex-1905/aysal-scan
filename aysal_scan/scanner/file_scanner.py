@@ -912,7 +912,13 @@ def scan_archive_ex(path: Path, limits: Optional[ArchiveLimits] = None, image: O
     if state.skipped_encrypted:
         notes.append(f"{path.name}: {state.skipped_encrypted} encrypted member(s) could not be read")
     if state.unreadable:
-        notes.append(f"{path.name}: {state.unreadable} member(s) or archive(s) could not be read")
+        why = "; ".join(state.reasons[:3])
+        notes.append(f"{path.name}: {state.unreadable} member(s) or archive(s) could not be read ({why})")
+    if state.permission_denied:
+        notes.append(
+            f"{path.name}: permission denied. A file written with sudo (for example docker save -o) belongs "
+            f"to root: run   sudo chown $USER {path}"
+        )
     return findings, raw_values, scanned, notes
 
 

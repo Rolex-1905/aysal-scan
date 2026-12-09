@@ -338,7 +338,9 @@ regression guard, **not** evidence of superiority.
   so is the image config, where `ENV` and build arguments (a common leak) live. Findings are located as
   `app.tar!layer2!/app/.env`. Limits stop decompression bombs: 5 MB per member, 20,000 members and 256 MB per archive
   (500,000 members and 4 GB for an image), nesting depth 2 (3 for an image); skipped or unreadable members are reported.
-  Encrypted members cannot be read and are counted. Not exercised against a real `docker save` by the maintainers.
+  Encrypted members cannot be read and are counted. If an archive you name cannot be read at all (damaged, or no
+  permission) the scan stops with an error instead of reporting "no secrets". `docker save -o` run with `sudo`
+  creates a file only root can read: `sudo chown $USER image.tar` first.
 - **Confidence** (`high` / `medium` / `low`) says how sure we are a finding is a real credential, separately from
   severity (how bad it would be). A provider confirming the credential, or a rule built on the provider's own key
   format, is `high`; a keyword-and-value rule (generic secret, JWT, custom rule) is `medium`; a bare high-entropy

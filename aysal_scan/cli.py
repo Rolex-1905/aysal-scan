@@ -253,6 +253,8 @@ def _run_scan(target: Path, opts: ScanOptions) -> None:
         elif target.is_file() and is_archive_name(target.name):
             progress.update(task, description="[cyan]Scanning archive")
             findings, raw_values, files_scanned, notes = scan_archive_ex(target)
+            if files_scanned == 0 and any("could not be read" in n for n in notes):
+                _fail("Nothing could be read from " + target.name + ": " + " ".join(notes))
             warnings.extend(notes)
 
         elif target.is_file():
