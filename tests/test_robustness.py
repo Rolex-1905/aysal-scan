@@ -87,32 +87,32 @@ def test_confidence_rank():
 
 
 def test_min_confidence_filters_and_explains(tmp_path):
-    (tmp_path / "a.env").write_text(f"db_password = '{A[:16]}'\nS={STRIPE}\n")
+    (tmp_path / "a.env").write_text(f"db_password = '{A[:16]}'\nS={STRIPE}\n", encoding="utf-8")
     base = ["scan", str(tmp_path), "--no-blast-radius", "--fail-on", "MEDIUM", "--min-severity", "INFO"]
     assert runner.invoke(app, base).exit_code == 1
     high = runner.invoke(app, base + ["--min-confidence", "high"])
     assert high.exit_code == 1 and "below --min-confidence" in high.output     # stripe stays: still fails
-    (tmp_path / "a.env").write_text(f"db_password = '{A[:16]}'\n")
+    (tmp_path / "a.env").write_text(f"db_password = '{A[:16]}'\n", encoding="utf-8")
     quiet = runner.invoke(app, base + ["--min-confidence", "high"])
     assert quiet.exit_code == 0 and "left out of the results" in quiet.output
     assert runner.invoke(app, base + ["--min-confidence", "bogus"]).exit_code == 2
 
 
 def test_confidence_appears_in_every_report(tmp_path):
-    (tmp_path / "a.env").write_text(f"S={STRIPE}\n")
+    (tmp_path / "a.env").write_text(f"S={STRIPE}\n", encoding="utf-8")
     out = tmp_path / "o"
     out.mkdir()
     r = runner.invoke(app, ["scan", str(tmp_path / "a.env"), "--no-blast-radius", "--report", "json",
                             "--output", str(out / "r.json"), "--output-sarif", str(out / "r.sarif"),
                             "--output-markdown", str(out / "r.md")])
     assert r.exit_code == 1
-    data = json.loads((out / "r.json").read_text())
+    data = json.loads((out / "r.json").read_text(encoding="utf-8"))
     assert data["schema_version"] == "1.2" and data["findings"][0]["confidence"] == "high"
-    assert json.loads((out / "r.sarif").read_text())["runs"][0]["results"][0]["properties"]["confidence"] == "high"
-    assert "Confidence" in (out / "r.md").read_text()
+    assert json.loads((out / "r.sarif").read_text(encoding="utf-8"))["runs"][0]["results"][0]["properties"]["confidence"] == "high"
+    assert "Confidence" in (out / "r.md").read_text(encoding="utf-8")
     html = runner.invoke(app, ["scan", str(tmp_path / "a.env"), "--no-blast-radius", "--report", "html",
                                "--output", str(out / "r.html")])
-    assert "confidence: high" in (out / "r.html").read_text()
+    assert "confidence: high" in (out / "r.html").read_text(encoding="utf-8")
 
 
 # ---------------------------------------------------------------------------
@@ -226,17 +226,18 @@ def test_damaged_archives_never_crash(tmp_path):
 def test_random_ignore_files_never_crash_a_scan(tmp_path):
     rng = random.Random(13)
     (tmp_path / "src").mkdir()
-    (tmp_path / "src" / "a.env").write_text(f"S={STRIPE}\n")
+    (tmp_path / "src" / "a.env").write_text(f"S={STRIPE}\n", encoding="utf-8")
     pieces = ["*", "**", "/", "!", "#", "src/", "a.env", "[", "]", "\\", "?", "  ", "\n", ".", "**/", "!src/a.env"]
     for _ in range(60):
-        (tmp_path / "AysalScanignore").write_text("".join(rng.choice(pieces) for _ in range(rng.randint(0, 20))))
+        (tmp_path / "AysalScanignore").write_text(
+            "".join(rng.choice(pieces) for _ in range(rng.randint(0, 20))), encoding="utf-8")
         scan_directory_ex(tmp_path)
 
 
 def test_hostile_filenames_do_not_break_a_scan(tmp_path):
     for name in ["a b.env", "ünï.env", "-rf.env", "--help.env", "x" * 200 + ".env", "a'b\".env", "$(id).env", "`id`.env"]:
         try:
-            (tmp_path / name).write_text(f"S={STRIPE}\n")
+            (tmp_path / name).write_text(f"S={STRIPE}\n", encoding="utf-8")
         except OSError:
             continue
     findings, _, stats = scan_directory_ex(tmp_path)
@@ -244,9 +245,9 @@ def test_hostile_filenames_do_not_break_a_scan(tmp_path):
 
 
 def test_invalid_ignore_patterns_are_skipped_and_reported_not_fatal(tmp_path):
-    (tmp_path / "a.env").write_text(f"S={STRIPE}\n")
-    (tmp_path / "b.log").write_text("x\n")
-    (tmp_path / "AysalScanignore").write_text("\\\n*.log\n")        # a lone backslash is invalid
+    (tmp_path / "a.env").write_text(f"S={STRIPE}\n", encoding="utf-8")
+    (tmp_path / "b.log").write_text("x\n", encoding="utf-8")
+    (tmp_path / "AysalScanignore").write_text("\\\n*.log\n", encoding="utf-8")        # a lone backslash is invalid
     findings, _, _ = scan_directory_ex(tmp_path)
     assert len(findings) == 1                                         # the valid *.log rule still works
     notes = " ".join(fs.ignore_warnings())

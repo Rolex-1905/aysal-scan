@@ -40,7 +40,7 @@ jobs:
           python-version: "3.12"
           cache: pip
       - run: pip install -e ".[dev,ui]" ruff==0.17.6 mypy==2.4.1
-      - name: Lint (real errors only: unused or undefined names, likely bugs)
+      - name: Lint (real errors only - unused or undefined names, likely bugs)
         run: ruff check aysal_scan
       - name: Type check
         run: mypy aysal_scan

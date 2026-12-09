@@ -261,7 +261,7 @@ def test_baseline_accepts_findings_below_the_display_level(tmp_path):
     base = tmp_path / "b.json"
     r = runner.invoke(app, ["scan", str(tmp_path), "--no-blast-radius", "--write-baseline", str(base)])
     assert r.exit_code == 0
-    assert base.read_text().count('"id"') >= 2          # the HIGH+ one AND the MEDIUM one
+    assert base.read_text(encoding="utf-8").count('"id"') >= 2          # the HIGH+ one AND the MEDIUM one
     r = runner.invoke(app, ["scan", str(tmp_path), "--no-blast-radius", "--baseline", str(base),
                             "--fail-on", "INFO"])
     assert r.exit_code == 0, r.output

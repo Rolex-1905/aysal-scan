@@ -147,7 +147,7 @@ def test_directory_scan_opens_archives_only_when_asked(tmp_path):
 
 def test_ignore_file_applies_to_archives(tmp_path):
     make_zip(tmp_path / "release.zip", {"conf/.env": ENV})
-    (tmp_path / "AysalScanignore").write_text("release.zip\n")
+    (tmp_path / "AysalScanignore").write_text("release.zip\n", encoding="utf-8")
     assert scan_directory_ex(tmp_path, scan_archives=True)[0] == []
 
 
@@ -228,7 +228,7 @@ def test_cli_scans_an_image_tarball(tmp_path):
 # ---------------------------------------------------------------------------
 
 def _git(cwd, *a):
-    return subprocess.run(["git", *a], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+    return subprocess.run(["git", *a], cwd=cwd, check=True, capture_output=True, text=True, encoding="utf-8").stdout.strip()
 
 
 @pytest.fixture
@@ -238,7 +238,7 @@ def repo(tmp_path):
     _git(tmp_path, "config", "user.name", "t")
     shas = []
     for name, text in (("a.txt", "one\n"), ("leak.env", f"STRIPE={STRIPE}\n"), ("c.txt", "three\n")):
-        (tmp_path / name).write_text(text)
+        (tmp_path / name).write_text(text, encoding="utf-8")
         _git(tmp_path, "add", "-A")
         _git(tmp_path, "commit", "-q", "-m", name)
         shas.append(_git(tmp_path, "rev-parse", "HEAD"))

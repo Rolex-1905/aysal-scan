@@ -289,7 +289,7 @@ _MIN_GIT = (2, 31)   # --diff-merges=first-parent
 
 def _git_version() -> tuple[int, int]:
     try:
-        out = subprocess.run(["git", "--version"], capture_output=True, text=True, timeout=30).stdout
+        out = subprocess.run(["git", "--version"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30).stdout
     except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
         raise _FastPathUnavailable(str(exc)) from exc
     m = re.search(r"(\d+)\.(\d+)", out)
@@ -329,7 +329,7 @@ def _unreachable_commits(root: Path) -> list[str]:
     """
     out = subprocess.run(
         ["git", "-C", str(root), "fsck", "--unreachable", "--no-reflogs", "--no-progress"],
-        capture_output=True, text=True, timeout=600,
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600,
     )
     shas = []
     for line in out.stdout.splitlines():
@@ -345,7 +345,7 @@ def check_ref(repo_path: Path, ref: str) -> None:
         raise ValueError(f"'{ref}' is not a valid git reference")
     out = subprocess.run(
         ["git", "-C", str(repo_path), "rev-parse", "--verify", "--quiet", "--end-of-options", f"{ref}^{{commit}}"],
-        capture_output=True, text=True, timeout=60,
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
     )
     if out.returncode != 0:
         raise ValueError(f"'{ref}' is not a commit in this repository (fetch it first, e.g. in CI use fetch-depth: 0)")
@@ -368,7 +368,7 @@ def _scan_commits_stream(
         probe = ["git", "-C", str(root), "rev-parse", "--verify", "-q", "HEAD"]
         if all_refs:
             probe = ["git", "-C", str(root), "for-each-ref", "--count=1", "--format=%(objectname)"]
-        out = subprocess.run(probe, capture_output=True, text=True, timeout=60)
+        out = subprocess.run(probe, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
         if (not all_refs and out.returncode != 0) or (all_refs and not out.stdout.strip()):
             return result
 
@@ -382,7 +382,7 @@ def _scan_commits_stream(
         elif n_commits:
             cmd += ["-n", str(n_commits)]
             total = subprocess.run(["git", "-C", str(root), "rev-list", "--count", "HEAD"],
-                                   capture_output=True, text=True, timeout=120).stdout.strip()
+                                   capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120).stdout.strip()
             result.partial_history = total.isdigit() and int(total) > n_commits
         elif all_refs:
             cmd.append("--all")
