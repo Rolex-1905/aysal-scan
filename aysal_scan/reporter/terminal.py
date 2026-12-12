@@ -44,7 +44,28 @@ _SEVERITY_RANK = {
 
 
 def _short_path(path: str, maxlen: int = 60) -> str:
-    return ("…" + path[-(maxlen - 1):]) if len(path) > maxlen else path
+    """Shorten a long path from the left, but keep the container for archive/image paths.
+
+    ``/tmp/img.tar!layer1!/usr/share/x`` becomes ``img.tar!layer1!/…/x`` rather than losing the
+    layer number, which is what tells two otherwise identical files apart.
+    """
+    if len(path) <= maxlen:
+        return path
+    if "!" in path:
+        parts = path.split("!")
+        base = parts[0].replace("\\", "/").rsplit("/", 1)[-1]
+        prefix = "!".join([base, *parts[1:-1]]) + "!"     # e.g. img.tar!layer1!
+        inner = parts[-1]
+        room = maxlen - len(prefix)
+        if room >= 12:
+            return prefix + (inner if len(inner) <= room else "…" + inner[-(room - 1):])
+    return "…" + path[-(maxlen - 1):]
+
+
+def _display_paths(paths: list[str]) -> list[str]:
+    """Shorten each path, but show in full any paths whose short forms would look identical."""
+    shorts = [_short_path(p) for p in paths]
+    return [p if shorts.count(sh) > 1 else sh for p, sh in zip(paths, shorts, strict=True)]
 
 
 def print_finding(f: Finding, verbose: bool = False) -> None:
@@ -55,7 +76,8 @@ def print_finding(f: Finding, verbose: bool = False) -> None:
     lines: list[str] = []
 
     # Primary location
-    location_str = escape(_short_path(f.file_path))
+    display = _display_paths([f.file_path] + [loc.file_path for loc in f.locations[:5]])
+    location_str = escape(display[0])
     if f.line_number:
         location_str += f" (line {f.line_number})"
     lines.append(f"  [bold]File    :[/bold]  {location_str}")
@@ -80,8 +102,8 @@ def print_finding(f: Finding, verbose: bool = False) -> None:
         lines.append("")
         label = f"Also in ({len(f.locations)} more location{'s' if len(f.locations) > 1 else ''}):"
         lines.append(f"  [bold]{escape(label)}[/bold]")
-        for loc in f.locations[:5]:
-            loc_str = "    " + escape(_short_path(loc.file_path))
+        for loc, shown in zip(f.locations[:5], display[1:], strict=True):
+            loc_str = "    " + escape(shown)
             if loc.line_number:
                 loc_str += f" (line {loc.line_number})"
             if loc.commit_hash:
@@ -167,8 +189,22 @@ def print_report(report: ScanReport, verbose: bool = False) -> None:
         table.add_row("Files skipped", str(report.files_skipped))
     table.add_row("Commits scanned", str(report.commits_scanned))
     table.add_row("Findings", str(len(report.findings)))
+    hidden_by_severity: list[tuple[Severity, int]] = []
     if hidden:
-        table.add_row("Hidden by --min-severity", str(hidden))
+        shown = {sev: 0 for sev in Severity}
+        for finding in report.findings:
+            shown[finding.severity] += 1
+        totals = {
+            Severity.CRITICAL: report.total_critical, Severity.HIGH: report.total_high,
+            Severity.MEDIUM: report.total_medium, Severity.LOW: report.total_low,
+            Severity.INFO: report.total_info,
+        }
+        hidden_by_severity = [
+            (sev, totals[sev] - shown[sev]) for sev in sorted(Severity, key=lambda x: _SEVERITY_RANK[x])
+            if totals[sev] - shown[sev] > 0
+        ]
+        detail = ", ".join(f"{n} {sev.value.lower()}" for sev, n in hidden_by_severity)
+        table.add_row("Hidden by --min-severity", f"{hidden}" + (f"  ({detail})" if detail else ""))
     if report.baselined:
         table.add_row("Baselined (accepted)", str(report.baselined))
     if report.total_critical:
@@ -201,6 +237,15 @@ def print_report(report: ScanReport, verbose: bool = False) -> None:
                     "--min-severity. The exit code still reflects them.[/bold red]"
                 )
     else:
+        hidden_medium_up = sum(
+            n for sev, n in hidden_by_severity if sev in (Severity.CRITICAL, Severity.HIGH, Severity.MEDIUM)
+        )
+        if hidden_medium_up:
+            console.print(
+                f"[yellow]ℹ {hidden_medium_up} MEDIUM-or-higher finding(s) are hidden by --min-severity; "
+                f"rerun with --min-severity MEDIUM to review them.[/yellow]"
+            )
+            console.print()
         ordered = sorted(
             report.findings,
             key=lambda x: (_SEVERITY_RANK[x.severity], -(x.risk_score or 0), x.file_path, x.line_number or 0),

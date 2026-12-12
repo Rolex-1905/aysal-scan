@@ -481,6 +481,79 @@ def _pem_block(lines: list[str], start: int) -> Optional[tuple[int, str]]:
     return end, body
 
 
+# ---------------------------------------------------------------------------
+# Public material: certificates, public keys and checksums are not secrets
+# ---------------------------------------------------------------------------
+# Only the *entropy fallback* is switched off for these. Every named rule (AWS keys, tokens,
+# private keys, ...) still runs on the same lines, so hiding a credential inside a fake
+# "certificate" does not make it invisible.
+
+_PUBLIC_PEM_BEGIN_RE = re.compile(
+    r"^\s*-----BEGIN ((?:TRUSTED |X509 |NEW )?(?:CERTIFICATE(?: REQUEST)?|CRL)"
+    r"|(?:RSA )?PUBLIC KEY)-----\s*$"
+)
+_PUBLIC_PEM_MAX_LINES = 400
+_CHECKSUM_TOKEN_RE = re.compile(r"(?:sha(?:1|224|256|384|512)|md5)-[A-Za-z0-9+/]+={0,2}")   # SRI / lockfiles
+_APK_CHECKSUM_RE = re.compile(r"Q1[A-Za-z0-9+/]{27}=|Q2[A-Za-z0-9+/]{43}=")               # apk db "C:" lines
+_SSH_PUBKEY_RE = re.compile(
+    r"(?:^|[\s,])(?:ssh-(?:rsa|ed25519|dss)|ecdsa-sha2-nistp(?:256|384|521)|sk-ssh-ed25519@openssh\.com)"
+    r"\s+(AAAA[A-Za-z0-9+/]{20,}={0,3})"
+)
+
+
+def _looks_like_der(body: str) -> bool:
+    """True when base64 ``body`` starts like a DER structure (SEQUENCE, 0x30): real certificates
+    and public keys do, so a block that only *claims* to be a certificate does not qualify."""
+    if len(body) < 32:
+        return False
+    try:
+        return base64.b64decode(body[:8], validate=True)[0] == 0x30
+    except (binascii.Error, ValueError, IndexError):
+        return False
+
+
+def _public_pem_lines(lines: list[str]) -> set[int]:
+    """Indexes of lines inside well-formed public PEM blocks (certificate, public key, CRL).
+
+    Fail-safe: a block with no END marker, a body line that is not base64, or a body that is not
+    DER-shaped is NOT suppressed, and private-key headers never match.
+    """
+    inside: set[int] = set()
+    n = len(lines)
+    i = 0
+    while i < n:
+        m = _PUBLIC_PEM_BEGIN_RE.match(lines[i])
+        if not m:
+            i += 1
+            continue
+        end_marker = f"-----END {m.group(1)}-----"
+        body: list[str] = []
+        j = i + 1
+        closed = False
+        while j < n and j <= i + _PUBLIC_PEM_MAX_LINES:
+            text = lines[j].strip()
+            if text == end_marker:
+                closed = True
+                break
+            if text and not _BASE64_LINE_RE.fullmatch(text):
+                break
+            if text:
+                body.append(text)
+            j += 1
+        if closed and _looks_like_der("".join(body)):
+            inside.update(range(i, j + 1))
+            i = j + 1
+        else:
+            i += 1
+    return inside
+
+
+def _is_checksum_token(token: str, line: str) -> bool:
+    if _CHECKSUM_TOKEN_RE.fullmatch(token):
+        return True
+    return line.lstrip().startswith("C:") and bool(_APK_CHECKSUM_RE.fullmatch(token))
+
+
 def _extract_gcp_json(content: str, match_start: int) -> Optional[tuple[dict, int, int]]:
     """Find the JSON object containing a service-account marker. Returns (obj, start, end offsets)."""
     decoder = json.JSONDecoder()
@@ -522,6 +595,7 @@ def scan_content(
 
     lines = [ln.rstrip("\r") for ln in content.split("\n")]
     suppressed: set[int] = set()           # line indices consumed by a PEM block / GCP JSON
+    public_lines = _public_pem_lines(lines) if "-----BEGIN" in content else set()   # certs / public keys
     paired_secrets: set[str] = set()       # secret halves already attached to an AWS key / Twilio SID
     line_spans: dict[int, list[tuple[int, int]]] = {}  # spans claimed by named rules, per line
     patterns = get_all_patterns()
@@ -685,8 +759,9 @@ def scan_content(
         line_spans[idx] = matched_spans
 
         # ---- Entropy fallback for secrets no named rule recognised ----
-        if idx in suppressed or not _entropy:
+        if idx in suppressed or idx in public_lines or not _entropy:
             continue
+        pub_spans = [m.span(1) for m in _SSH_PUBKEY_RE.finditer(line)] if "AAAA" in line else []
         for tok in _ENTROPY_TOKEN_RE.finditer(line):
             if any(tok.start() < e and tok.end() > s for s, e in matched_spans):
                 continue
@@ -698,6 +773,10 @@ def scan_content(
                 continue                    # file path / URL fragment
             if not any(ch.isdigit() for ch in token):
                 continue                    # identifiers and prose are letters-only
+            if pub_spans and any(tok.start() < e and tok.end() > b for b, e in pub_spans):
+                continue                    # SSH public key
+            if _is_checksum_token(token, line):
+                continue                    # SRI / apk package checksum
             if not is_high_entropy_secret(token):
                 continue
             secret_id = _secret_id(token)

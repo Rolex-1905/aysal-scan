@@ -10,6 +10,37 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
+## [1.1.0.dev9] - 2026-12-11 (development milestone; not published)
+
+Found by scanning a real `docker save` of alpine (75 files): 2,700 INFO findings and one real secret. Every
+INFO finding was a CA-certificate line, an apk public key or an apk package checksum.
+
+### Fixed
+- **Certificates, public keys and package checksums are no longer reported as "High Entropy String".**
+  - `CERTIFICATE`, `TRUSTED CERTIFICATE`, `CERTIFICATE REQUEST`, `X509 CRL`, `PUBLIC KEY` and `RSA PUBLIC KEY` PEM
+    blocks are skipped by the entropy fallback, but only when the block is well formed: it must end with its
+    matching `END` line, contain only base64, and decode to a DER structure (a real certificate or public key
+    always starts with an ASN.1 SEQUENCE). Anything else is still scanned.
+  - SSH public-key lines (`ssh-ed25519 AAAA...`, `ssh-rsa`, `ecdsa-sha2-*`), SRI hashes (`sha512-...`) and apk
+    `C:Q1...=` checksums are skipped. The same-looking token elsewhere, or a secret on the same line, is still
+    reported.
+  - **Only the entropy fallback is switched off.** Private keys, AWS keys, tokens and every other named rule keep
+    running on the same lines, so a credential hidden inside a fake "certificate" is still found.
+- **Two locations that looked identical in the report were different files.** Paths were shortened from the left,
+  which cut off the layer number and the directory (`/usr/share/apk/keys/x` and `/etc/apk/keys/x` both became
+  `…pk/keys/x`). Shortening now keeps `image.tar!layerN!`, and any paths that would still look the same are shown
+  in full.
+- **"Hidden by --min-severity" now says what is hidden**, for example `2701  (1 medium, 2700 info)`, and prints a
+  hint when MEDIUM or higher findings are among them. Before, a real MEDIUM credential was indistinguishable from
+  thousands of INFO lines.
+
+### Added
+- `tests/test_public_material.py`: 24 tests, including an image shaped like the real alpine test and the opposite
+  direction (private keys, named rules inside a fake certificate, unterminated or non-DER "certificates" must still
+  be reported).
+
+---
+
 ## [1.1.0.dev8] - 2026-12-09 (development milestone; not published)
 
 Found by the first run against a real `docker save` image on Kali.

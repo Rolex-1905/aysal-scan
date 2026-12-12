@@ -127,7 +127,7 @@ is detected and scored without a network call.
 | More AI / ML | Groq, Replicate, OpenRouter, Perplexity, xAI, LangSmith, Pinecone | Groq ✔ · Replicate ✔ · OpenRouter ✔ (see note) |
 | Developer & infra services | Sentry, New Relic, CircleCI, Terraform Cloud, Pulumi, Grafana, Atlassian, Discord bot, Dropbox, Airtable, Asana, Contentful | Sentry ✔ · CircleCI ✔ · Terraform ✔ · Pulumi ✔ · Discord ✔ · Airtable ✔ · Asana ✔ (see note) |
 | Email / payments (more) | Mailchimp, Mailgun, Square, Braintree | Mailchimp ✔ · Mailgun ✔ |
-| Heuristic | `password=`/`token=`-style assignments (placeholder- and code-reference-filtered), high-entropy strings | — |
+| Heuristic | `password=`/`token=`-style assignments (placeholder- and code-reference-filtered), high-entropy strings (certificates, public keys and package checksums are skipped; named rules still run on them) | — |
 
 Verifiers marked “see note” were written from each provider's documentation and are covered by mocked tests only: they have **not** been exercised against the live APIs by the maintainers. Use `scripts/live_verify.py` with your own free throwaway credential to check one (see `docs/LIVE_VERIFICATION.md`).
 
