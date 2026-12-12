@@ -79,7 +79,8 @@ def _finding_html(f) -> str:
         factors = "".join(f"<li>{e(x)}</li>" for x in f.risk_factors)
         tags = " ".join(f'<span class="tag">{e(t)}</span>' for t in f.tags)
         risk_html = (
-            f'<p><strong>Risk score:</strong> {int(f.risk_score)}/100 {tags}</p>'
+            f'<p><strong>Risk score:</strong> {int(f.risk_score)}/100 '
+            f'<span class="tag">confidence: {e(f.confidence or "n/a")}</span> {tags}</p>'
             f'<details><summary>Why this score?</summary><ul>{factors}</ul></details>'
         )
 

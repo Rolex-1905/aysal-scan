@@ -1,4 +1,9 @@
-"""Slack Webhook URL checker."""
+"""Slack Webhook URL checker (opt-in: ``--verify-slack-webhooks``).
+
+This is the one verifier that is not a pure read: it POSTs an empty JSON body. A live webhook
+answers HTTP 400 ``no_text`` and delivers nothing, but because it is a POST it is switched off
+unless the user asks for it. Only the exact ``no_text`` answer counts as active.
+"""
 from __future__ import annotations
 
 import httpx
@@ -33,7 +38,7 @@ class SlackWebhookChecker(BaseChecker):
                     risk_summary="Slack webhook URL is invalid or has been revoked.",
                     remediation="Remove from git history.",
                 )
-            if body == "no_text" or status == 400:
+            if body == "no_text":
                 return BlastRadiusResult(
                     is_active=True, check_performed=True,
                     risk_summary=(

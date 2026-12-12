@@ -12,6 +12,7 @@ from typing import Callable, Optional
 from aysal_scan.blast_radius.anthropic_checker import AnthropicChecker
 from aysal_scan.blast_radius.aws import AWSChecker
 from aysal_scan.blast_radius.azure import AzureChecker
+from aysal_scan.blast_radius.base import BaseChecker
 from aysal_scan.blast_radius.digitalocean import DigitalOceanChecker
 from aysal_scan.blast_radius.gcp import GCPServiceAccountChecker
 from aysal_scan.blast_radius.generic import GenericChecker
@@ -26,6 +27,7 @@ from aysal_scan.blast_radius.openai_checker import OpenAIChecker
 from aysal_scan.blast_radius.pypi import PyPIChecker
 from aysal_scan.blast_radius.sendgrid import SendGridChecker
 from aysal_scan.blast_radius.slack import SlackChecker
+from aysal_scan.blast_radius.services import SERVICE_CHECKERS
 from aysal_scan.blast_radius.slack_webhook import SlackWebhookChecker
 from aysal_scan.blast_radius.stripe import StripeChecker
 from aysal_scan.blast_radius.twilio import TwilioChecker
@@ -51,10 +53,10 @@ _NETWORK_CHECKERS = {
     SecretType.SENDGRID: SendGridChecker(),
     SecretType.SLACK_BOT: _slack,
     SecretType.SLACK_TOKEN: _slack,
-    SecretType.SLACK_WEBHOOK: SlackWebhookChecker(),
     SecretType.TWILIO: TwilioChecker(),
     SecretType.HEROKU: HerokuChecker(),
     SecretType.GOOGLE_API: GoogleChecker(),
+    **SERVICE_CHECKERS,
 }
 
 # Checkers that never touch the network (decode / static analysis only).
@@ -67,10 +69,38 @@ _LOCAL_CHECKERS = {
 
 _GENERIC = GenericChecker()
 
+
+class _OptInChecker(BaseChecker):
+    """Stands in for a checker that is switched off unless the user asks for it."""
+
+    PROVIDER = "Slack webhook"
+
+    def check(self, secret_value: str) -> BlastRadiusResult:
+        return BlastRadiusResult(
+            is_active=None, check_performed=False,
+            risk_summary=(
+                "Not verified: the only way to test a Slack webhook is to POST to it, which is a "
+                "write-type request. Pass --verify-slack-webhooks to allow it. Treat as active."
+            ),
+        )
+
+
+# Checkers that are OFF by default because their request is not strictly read-only.
+_WEBHOOK_CHECKER = SlackWebhookChecker()
+_OPT_IN_OFF = _OptInChecker()
+_options = {"slack_webhooks": False}
+
+
+def configure_verification(slack_webhooks: bool = False) -> None:
+    """Switch on the opt-in checkers (set per scan by the command line)."""
+    _options["slack_webhooks"] = bool(slack_webhooks)
+
 NETWORK_SECRET_TYPES = frozenset(_NETWORK_CHECKERS)
 
 
 def _get_checker(finding: Finding):
+    if finding.secret_type == SecretType.SLACK_WEBHOOK:
+        return _WEBHOOK_CHECKER if _options["slack_webhooks"] else _OPT_IN_OFF
     return (
         _NETWORK_CHECKERS.get(finding.secret_type)
         or _LOCAL_CHECKERS.get(finding.secret_type)
@@ -79,6 +109,8 @@ def _get_checker(finding: Finding):
 
 
 def needs_network(finding: Finding) -> bool:
+    if finding.secret_type == SecretType.SLACK_WEBHOOK:
+        return bool(_options["slack_webhooks"])
     return finding.secret_type in NETWORK_SECRET_TYPES
 
 

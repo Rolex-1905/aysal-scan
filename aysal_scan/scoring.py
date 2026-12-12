@@ -18,7 +18,7 @@ from __future__ import annotations
 from datetime import date, datetime
 from typing import Iterable, Optional
 
-from aysal_scan.models import Finding, SecretType
+from aysal_scan.models import Finding, SecretType, Severity
 
 _TYPE_POINTS: dict[SecretType, int] = {
     SecretType.AWS_ACCESS_KEY: 15, SecretType.PRIVATE_KEY: 15, SecretType.STRIPE_SECRET: 15,
@@ -50,17 +50,17 @@ def score_finding(f: Finding, today: Optional[date] = None) -> tuple[int, list[s
     score = 0
     factors: list[str] = []
 
-    verified = br is not None and br.check_performed
-    active = verified and br.is_active is True
-    revoked = verified and br.is_active is False
+    active = br is not None and br.check_performed and br.is_active is True
+    revoked = br is not None and br.check_performed and br.is_active is False
 
     if active:
+        assert br is not None
         score += 40
         factors.append("credential verified live (+40)")
-        pts = _PRIVILEGE_POINTS.get(br.privilege, 10)
+        pts = _PRIVILEGE_POINTS.get(br.privilege or "", 10)
         score += pts
         label = {"admin": "admin-level privileges", "write": "write privileges",
-                 "read": "read-only privileges"}.get(br.privilege, "privileges unknown")
+                 "read": "read-only privileges"}.get(br.privilege or "", "privileges unknown")
         factors.append(f"{label} (+{pts})")
     elif revoked:
         factors.append("credential verified revoked/expired (0)")
@@ -110,9 +110,47 @@ def score_finding(f: Finding, today: Optional[date] = None) -> tuple[int, list[s
     return max(0, min(100, score)), factors
 
 
+CONFIDENCE_LEVELS = ("low", "medium", "high")
+
+
+def confidence_rank(level: Optional[str]) -> int:
+    """0 = low, 1 = medium, 2 = high (unknown counts as low)."""
+    try:
+        return CONFIDENCE_LEVELS.index((level or "low").lower())
+    except ValueError:
+        return 0
+
+
+def confidence_of(f: Finding) -> str:
+    """How sure we are that ``f`` is a real credential (not how damaging it would be: that is severity).
+
+    * A provider answering about the exact credential (live or revoked) means it is real: high.
+    * A rule built around the provider's own key format is high; a keyword-and-value rule (generic
+      secret, JWT, custom rule) is medium; a bare high-entropy string is low.
+    * Sitting in an example/template file or a build/vendor folder lowers it one level, and an
+      INFO-level hit from a provider-format rule is a documentation sample: low.
+    """
+    br = f.blast_radius
+    if br is not None and br.check_performed and br.is_active is not None:
+        return "high"
+    rule = f.rule_id or ""
+    if rule == "high-entropy-string":
+        level = 0
+    elif rule in ("generic-secret-assignment", "jwt") or rule.startswith("custom"):
+        level = 1
+    else:
+        level = 2
+        if f.severity == Severity.INFO:
+            level = 0
+    if "example-file" in f.tags or "build-artifact" in f.tags:
+        level -= 1
+    return CONFIDENCE_LEVELS[max(level, 0)]
+
+
 def apply_scores(findings: Iterable[Finding], today: Optional[date] = None) -> list[Finding]:
-    """Attach ``risk_score`` / ``risk_factors`` to every finding (in place) and return them."""
+    """Attach ``risk_score`` / ``risk_factors`` / ``confidence`` to every finding (in place) and return them."""
     out = list(findings)
     for f in out:
         f.risk_score, f.risk_factors = score_finding(f, today)
+        f.confidence = confidence_of(f)
     return out
