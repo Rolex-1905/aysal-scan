@@ -21,7 +21,8 @@ pytest            # must pass; coverage gate is 80%
    `is_active=None`, never `True`.
 3. **Only an HTTP 200 means "active".** Use `BaseChecker.classify_status` in every checker.
 4. **Escape untrusted text** (`rich.markup.escape`, `html.escape`) before it reaches any output.
-5. **Verification is read-only** and goes only to the provider the secret's format identifies.
+5. **Verification is read-only** and goes only to the provider the secret's format identifies. A checker whose
+   request cannot be a pure read must be opt-in (see the Slack webhook checker).
 6. **Test fixtures must not be real credentials.** Build realistic-looking ones at runtime
    (`"sk_live_" + "a1B2c3D4" * 3`) so GitHub push protection does not block the push.
 7. Do not claim anything in the README that a test does not demonstrate.
@@ -33,7 +34,7 @@ pytest            # must pass; coverage gate is 80%
 2. Add provider-specific guidance in `remediation.py`.
 3. If the provider has a safe read-only endpoint, add a checker in `blast_radius/` built on
    `classify_status`, register it in `blast_radius/__init__.py`, and test 200 / 401 / 403 / 429 / 5xx.
-4. Add cases to `tests/test_scanner_v2.py` and, for benchmark coverage, `benchmarks/corpus.py`.
+4. Add cases to `tests/test_scanner_regressions.py` and, for benchmark coverage, `benchmarks/corpus.py`.
 
 ## Commit style
 

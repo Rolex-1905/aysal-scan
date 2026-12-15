@@ -42,7 +42,7 @@ class TestScanCommand:
         assert result.exit_code == 0
 
     def test_aws_key_detected(self, tmp_path):
-        _write(tmp_path, "aws.env", "AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE\n")
+        _write(tmp_path, "aws.env", "AWS_ACCESS_KEY_ID=" + "AKIA" + "QX7Z3KD9M2PL8WTR" + "\n")
         result = runner.invoke(app, ["scan", str(tmp_path), "--no-blast-radius", "--no-fail"])
         assert "AWS" in result.output
 

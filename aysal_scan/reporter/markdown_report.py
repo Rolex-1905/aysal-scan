@@ -33,6 +33,7 @@ def render_markdown(report: ScanReport) -> str:
         f"- Files scanned: {report.files_scanned} · Commits scanned: {report.commits_scanned}",
         f"- Critical: {report.total_critical} · High: {report.total_high} · "
         f"Medium: {report.total_medium} · Low: {report.total_low} · Info: {report.total_info}",
+        *([f"- Baselined (accepted, not counted): {report.baselined}"] if report.baselined else []),
         "",
     ]
     if report.warnings:
@@ -43,8 +44,8 @@ def render_markdown(report: ScanReport) -> str:
         return "\n".join(lines) + "\n"
 
     lines += [
-        "| Severity | Type | Location | Risk | Status | Finding ID |",
-        "|---|---|---|---|---|---|",
+        "| Severity | Type | Location | Risk | Confidence | Status | CWE | Finding ID |",
+        "|---|---|---|---|---|---|---|---|",
     ]
     ordered = sorted(
         report.findings,
@@ -55,7 +56,7 @@ def render_markdown(report: ScanReport) -> str:
         risk = f"{f.risk_score}/100" if f.risk_score is not None else "-"
         lines.append(
             f"| {_ICON[f.severity]} {f.severity.value} | {_cell(f.secret_type.value)} | {loc} | "
-            f"{risk} | {_status(f)} | `{f.id[:12]}…` |"
+            f"{risk} | {f.confidence or '-'} | {_status(f)} | {_cell(', '.join(f.cwe)) or '-'} | `{f.id[:12]}…` |"
         )
     lines += ["", "<details><summary>Remediation</summary>", ""]
     seen = set()

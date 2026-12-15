@@ -14,6 +14,51 @@ _REMEDIATION = (
 )
 
 
+_AWS_MANAGED_PREFIX = "arn:aws:iam::aws:policy/"
+_ESCALATION_ACTIONS = frozenset({
+    "iam:*", "sts:*", "iam:passrole", "iam:createaccesskey", "iam:attachuserpolicy",
+    "iam:putuserpolicy", "iam:createpolicyversion", "iam:attachrolepolicy", "iam:putrolepolicy",
+})
+
+
+def _as_list(value) -> list:
+    if isinstance(value, str):
+        return [value]
+    return list(value) if isinstance(value, (list, tuple)) else []
+
+
+def policy_privilege(doc) -> "str | None":
+    """Classify an IAM policy document as ``"admin"``, ``"write"`` or None (nothing notable).
+
+    ``admin``: an unconditional Allow of every action (``"*"``) on every resource, which is
+    AdministratorAccess in effect whatever the policy is called. ``write``: wildcards for a whole
+    service (``s3:*``), actions that let a caller grant themselves more access (``iam:PassRole``),
+    or a conditional all-actions Allow. Only the policy text is read; nothing is evaluated.
+    """
+    if not isinstance(doc, dict):
+        return None
+    statements = doc.get("Statement")
+    if isinstance(statements, dict):
+        statements = [statements]
+    if not isinstance(statements, list):
+        return None
+    result = None
+    for st in statements:
+        if not isinstance(st, dict) or st.get("Effect") != "Allow":
+            continue
+        actions = [a for a in _as_list(st.get("Action")) if isinstance(a, str)]
+        everything = "*" in _as_list(st.get("Resource"))
+        if "*" in actions and everything:
+            if not st.get("Condition"):
+                return "admin"
+            result = "write"
+        elif any(a.lower() in _ESCALATION_ACTIONS or a.endswith(":*") for a in actions):
+            result = "write"
+        elif st.get("NotAction") is not None and everything:
+            result = "write"
+    return result
+
+
 def _error_code(exc: Exception) -> str:
     response = getattr(exc, "response", None)
     if isinstance(response, dict):
@@ -85,23 +130,44 @@ class AWSChecker(BaseChecker):
             elif user_name:
                 iam = session.client("iam", config=cfg)
 
-                def add(label: str, base_name: str) -> None:
+                def add(label: str, base_name: str, doc=None) -> None:
                     nonlocal is_admin, is_write
+                    found = policy_privilege(doc)
+                    if found == "admin" and base_name != _ADMIN_POLICY:
+                        label += " (allows every action on every resource)"
                     if label not in permissions:
                         permissions.append(label)
-                    if base_name == _ADMIN_POLICY:
+                    if base_name == _ADMIN_POLICY or found == "admin":
                         is_admin = True
-                    elif base_name in _WRITE_POLICIES:
+                    elif base_name in _WRITE_POLICIES or found == "write":
                         is_write = True
+
+                def managed_document(arn: str):
+                    """Policy text of a customer-managed policy (AWS-managed ones are known by name)."""
+                    nonlocal enumeration_failed
+                    if not arn or arn.startswith(_AWS_MANAGED_PREFIX):
+                        return None
+                    try:
+                        pol = iam.get_policy(PolicyArn=arn)["Policy"]
+                        version = iam.get_policy_version(PolicyArn=arn, VersionId=pol["DefaultVersionId"])
+                        return version["PolicyVersion"]["Document"]
+                    except Exception:
+                        enumeration_failed = True
+                        return None
 
                 try:
                     for p in iam.list_attached_user_policies(UserName=user_name).get("AttachedPolicies", []):
-                        add(p["PolicyName"], p["PolicyName"])
+                        add(p["PolicyName"], p["PolicyName"], managed_document(p.get("PolicyArn", "")))
                 except Exception:
                     enumeration_failed = True
                 try:
                     for name in iam.list_user_policies(UserName=user_name).get("PolicyNames", []):
-                        add(f"{name} (inline)", "")
+                        doc = None
+                        try:
+                            doc = iam.get_user_policy(UserName=user_name, PolicyName=name)["PolicyDocument"]
+                        except Exception:
+                            enumeration_failed = True
+                        add(f"{name} (inline)", "", doc)
                 except Exception:
                     enumeration_failed = True
                 try:
@@ -109,7 +175,14 @@ class AWSChecker(BaseChecker):
                         gname = group["GroupName"]
                         try:
                             for p in iam.list_attached_group_policies(GroupName=gname).get("AttachedPolicies", []):
-                                add(f"{p['PolicyName']} (via group: {gname})", p["PolicyName"])
+                                add(f"{p['PolicyName']} (via group: {gname})", p["PolicyName"],
+                                    managed_document(p.get("PolicyArn", "")))
+                        except Exception:
+                            enumeration_failed = True
+                        try:
+                            for name in iam.list_group_policies(GroupName=gname).get("PolicyNames", []):
+                                doc = iam.get_group_policy(GroupName=gname, PolicyName=name)["PolicyDocument"]
+                                add(f"{name} (inline, via group: {gname})", "", doc)
                         except Exception:
                             enumeration_failed = True
                 except Exception:
