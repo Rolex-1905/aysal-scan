@@ -10,6 +10,26 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
+## [1.1.0.dev10] - 2026-12-12 (development milestone; not published)
+
+dev9 was checked against a real `docker save` on Kali and still reported 66 INFO findings: the apk database has
+two more digest formats than the one dev9 handled.
+
+### Fixed
+- **apk package databases are fully recognized.** `lib/apk/db/installed` holds `C:` (package) digests and `Z:` (file)
+  digests; dev9 only skipped `C:`. `lib/apk/db/triggers` lines (a digest followed by paths) are also skipped.
+  Verified on the real Alpine 3.20 rootfs: 0 findings at `--min-severity INFO`, and the planted Stripe key and the
+  `ENV` token are still found.
+- **Other digest-only lines** that produced the same noise: `go.sum` / `go.work.sum` (`h1:` hashes) and Python wheel
+  `*.dist-info/RECORD` lines (`sha256=` hashes).
+- A digest line must match **in full**. A credential appended to a digest line, or the same digest shape in an
+  ordinary file, is still reported.
+
+### Changed
+- Digest recognition is now by whole line (`_is_checksum_line`) rather than by token, which is stricter.
+
+---
+
 ## [1.1.0.dev9] - 2026-12-11 (development milestone; not published)
 
 Found by scanning a real `docker save` of alpine (75 files): 2,700 INFO findings and one real secret. Every

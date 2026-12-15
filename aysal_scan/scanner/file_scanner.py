@@ -494,7 +494,15 @@ _PUBLIC_PEM_BEGIN_RE = re.compile(
 )
 _PUBLIC_PEM_MAX_LINES = 400
 _CHECKSUM_TOKEN_RE = re.compile(r"(?:sha(?:1|224|256|384|512)|md5)-[A-Za-z0-9+/]+={0,2}")   # SRI / lockfiles
-_APK_CHECKSUM_RE = re.compile(r"Q1[A-Za-z0-9+/]{27}=|Q2[A-Za-z0-9+/]{43}=")               # apk db "C:" lines
+_APK_SUM = r"Q(?:1[A-Za-z0-9+/]{27}|2[A-Za-z0-9+/]{43})="                               # apk SHA-1 / SHA-256 digest
+# Whole-line formats that are nothing but a name and a digest. A line must match in full, so a
+# credential appended to such a line is not hidden by it.
+_CHECKSUM_LINE_RES = (
+    re.compile(rf"[CZ]:{_APK_SUM}"),                                                  # apk db: package (C:) and file (Z:) digests
+    re.compile(r"\S+\s+v\S+\s+h1:[A-Za-z0-9+/]{43}="),                                # go.sum / go.work.sum
+    re.compile(r"[^,\s]+,sha256=[A-Za-z0-9_-]{43},\d*"),                               # Python wheel *.dist-info/RECORD
+)
+_APK_TRIGGERS_RE = re.compile(rf"{_APK_SUM}(?:\s+\S+)+")                              # apk db "triggers": digest + paths
 _SSH_PUBKEY_RE = re.compile(
     r"(?:^|[\s,])(?:ssh-(?:rsa|ed25519|dss)|ecdsa-sha2-nistp(?:256|384|521)|sk-ssh-ed25519@openssh\.com)"
     r"\s+(AAAA[A-Za-z0-9+/]{20,}={0,3})"
@@ -548,10 +556,18 @@ def _public_pem_lines(lines: list[str]) -> set[int]:
     return inside
 
 
-def _is_checksum_token(token: str, line: str) -> bool:
-    if _CHECKSUM_TOKEN_RE.fullmatch(token):
+def _is_checksum_token(token: str) -> bool:
+    return bool(_CHECKSUM_TOKEN_RE.fullmatch(token))
+
+
+def _is_checksum_line(line: str, norm_path: str) -> bool:
+    """True for a line that is only a package or file digest in a known lock/db format."""
+    text = line.strip()
+    if not text or len(text) > 400:
+        return False
+    if any(r.fullmatch(text) for r in _CHECKSUM_LINE_RES):
         return True
-    return line.lstrip().startswith("C:") and bool(_APK_CHECKSUM_RE.fullmatch(token))
+    return "apk/db/" in norm_path and bool(_APK_TRIGGERS_RE.fullmatch(text))
 
 
 def _extract_gcp_json(content: str, match_start: int) -> Optional[tuple[dict, int, int]]:
@@ -596,6 +612,7 @@ def scan_content(
     lines = [ln.rstrip("\r") for ln in content.split("\n")]
     suppressed: set[int] = set()           # line indices consumed by a PEM block / GCP JSON
     public_lines = _public_pem_lines(lines) if "-----BEGIN" in content else set()   # certs / public keys
+    norm_path = file_path.replace("\\", "/")
     paired_secrets: set[str] = set()       # secret halves already attached to an AWS key / Twilio SID
     line_spans: dict[int, list[tuple[int, int]]] = {}  # spans claimed by named rules, per line
     patterns = get_all_patterns()
@@ -761,6 +778,8 @@ def scan_content(
         # ---- Entropy fallback for secrets no named rule recognised ----
         if idx in suppressed or idx in public_lines or not _entropy:
             continue
+        if _is_checksum_line(line, norm_path):
+            continue                        # apk db / go.sum / wheel RECORD digest lines
         pub_spans = [m.span(1) for m in _SSH_PUBKEY_RE.finditer(line)] if "AAAA" in line else []
         for tok in _ENTROPY_TOKEN_RE.finditer(line):
             if any(tok.start() < e and tok.end() > s for s, e in matched_spans):
@@ -775,8 +794,8 @@ def scan_content(
                 continue                    # identifiers and prose are letters-only
             if pub_spans and any(tok.start() < e and tok.end() > b for b, e in pub_spans):
                 continue                    # SSH public key
-            if _is_checksum_token(token, line):
-                continue                    # SRI / apk package checksum
+            if _is_checksum_token(token):
+                continue                    # SRI hash
             if not is_high_entropy_secret(token):
                 continue
             secret_id = _secret_id(token)

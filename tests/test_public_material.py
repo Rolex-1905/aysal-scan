@@ -49,6 +49,11 @@ def pem(kind: str, raw: bytes) -> str:
     return f"{BEGIN}{kind}-----\n{wrap(raw)}\n{END}{kind}-----\n"
 
 
+def apk_sum() -> str:
+    """An apk digest as written in /lib/apk/db: ``Q1`` + base64(sha1)."""
+    return "Q1" + base64.b64encode(RNG.randbytes(20)).decode()
+
+
 def der(n: int = 300, lead: bytes = b"\x30\x82\x01\x22") -> bytes:
     return lead + RNG.randbytes(n)
 
@@ -111,10 +116,44 @@ def test_sri_hashes_are_not_secrets():
         assert found(f"integrity {algo}-" + base64.b64encode(RNG.randbytes(n)).decode() + "\n") == []
 
 
-def test_apk_checksums_are_not_secrets_but_only_on_apk_c_lines():
-    token = "Q1" + base64.b64encode(RNG.randbytes(21)).decode()[:27] + "="
-    assert found(f"C:{token}\n", "installed") == []
-    assert found(f"password {token}\n", "notes.txt") != []        # same shape elsewhere is still reported
+# real lines copied from alpine's /lib/apk/db/installed (public package digests)
+REAL_APK_LINES = (
+    "C:Q1qKcZ+j23xssAXmgQhkOO8dHnbWw=",
+    "Z:Q1vfk1apUWI4yLJGhhNRd0kJixfvY=",
+    "Z:Q1WUbh6TBYNVK7e4Y+uUvLs/7viqk=",
+    "Z:Q1OFZt+ZMp7j0Gny0rqSKuWJyqYmA=",
+)
+
+
+def test_real_apk_db_lines_are_not_secrets():
+    assert found("\n".join(REAL_APK_LINES) + "\n", "/tmp/img.tar!layer1!/lib/apk/db/installed") == []
+
+
+def test_apk_package_and_file_digests_and_triggers_are_not_secrets():
+    db = f"C:{apk_sum()}\nP:busybox\nZ:{apk_sum()}\n"
+    assert found(db, "lib/apk/db/installed") == []
+    triggers = f"{apk_sum()} /bin /usr/bin /sbin\n"
+    assert found(triggers, "/tmp/img.tar!layer1!/lib/apk/db/triggers") == []
+
+
+def test_the_same_digest_shape_in_other_places_is_still_reported():
+    token = REAL_APK_LINES[1][2:]                  # a digest the entropy check is known to flag
+    assert found(f"{token} /bin /usr/bin\n", "notes/triggers.txt") != []       # triggers format only counts under apk/db
+    assert found(f"password {token}\n", "notes.txt") != []
+    assert found(f"x:{token}\n", "notes.txt") != []
+
+
+def test_a_credential_appended_to_a_digest_line_is_still_found():
+    secret = base64.b64encode(RNG.randbytes(30)).decode()
+    assert found(f"Z:{REAL_APK_LINES[1][2:]} {secret}\n", "lib/apk/db/installed") != []
+
+
+def test_go_sum_and_wheel_record_digest_lines_are_not_secrets():
+    h1 = base64.b64encode(RNG.randbytes(32)).decode()
+    assert found(f"github.com/pkg/errors v0.9.1 h1:{h1}\ngithub.com/pkg/errors v0.9.1/go.mod h1:{h1}\n", "go.sum") == []
+    sha = base64.urlsafe_b64encode(RNG.randbytes(32)).decode().rstrip("=")
+    assert found(f"pkg/__init__.py,sha256={sha},123\npkg/core.py,sha256={sha},4567\n",
+                 "pkg-1.0.dist-info/RECORD") == []
 
 
 def test_ssh_public_keys_are_not_secrets():
@@ -158,13 +197,15 @@ STRIPE = "sk_live_" + "a1B2c3D4" * 3
 def alpine_like_image(tmp_path: Path, extra: dict | None = None) -> Path:
     pubkey = pem("PUBLIC KEY", der(294)).encode()
     apk_db = "".join(
-        f"C:Q1{base64.b64encode(RNG.randbytes(21)).decode()[:27]}=\nP:pkg{i}\nV:1.0\n\n" for i in range(40)
+        f"C:{apk_sum()}\nP:pkg{i}\nV:1.0\nF:usr/lib\nR:file{i}.so\nZ:{apk_sum()}\n\n" for i in range(40)
     ).encode()
+    apk_triggers = "".join(f"{apk_sum()} /lib /usr/lib /usr/share/dir{i}\n" for i in range(5)).encode()
     files = {
         "etc/ssl/certs/ca-certificates.crt": "".join(pem("CERTIFICATE", der(1100)) for _ in range(25)).encode(),
         "etc/apk/keys/alpine-devel@lists.example.org-4a6a0840.rsa.pub": pubkey,
         "usr/share/apk/keys/alpine-devel@lists.example.org-4a6a0840.rsa.pub": pubkey,   # same key, 2 dirs
         "lib/apk/db/installed": apk_db,
+        "lib/apk/db/triggers": apk_triggers,
         "app/.env": f"STRIPE={STRIPE}\n".encode(),
         **(extra or {}),
     }
